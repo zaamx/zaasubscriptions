@@ -24,13 +24,16 @@ export type CartSubscriptionMetadata = {
 }
 
 // Add this to track subscription items
-export type CreateSubscriptionItemData = {
-  subscription: string;
+export type SubscriptionItemInput = {
   variant_id: string;
   title: string;
   quantity: number;
   unit_price: number;
   metadata?: Record<string, unknown>;
+}
+
+export type CreateSubscriptionItemData = SubscriptionItemInput & {
+  subscription: string;
 }
 
 export type CreateSubscriptionData = {
@@ -41,7 +44,7 @@ export type CreateSubscriptionData = {
   last_order_date?: Date
   next_order_date?: Date
   expiration_date?: Date
-  items: CreateSubscriptionItemData[]
+  items: SubscriptionItemInput[]
   metadata?: Record<string, unknown>
 }
 

@@ -4,17 +4,53 @@ import SubscriptionItem from "./models/subscription-item";
 import { 
   CreateSubscriptionData, 
   SubscriptionData, 
-  SubscriptionInterval, 
   SubscriptionStatus,
-  CreateSubscriptionItemData
+  CreateSubscriptionItemData,
+  SubscriptionItemInput
 } from "./types";
 import moment from "moment";
+
+const RENEWAL_INTERVAL_WEEKS = 4
+
+const alignToNextMonday = (date: moment.Moment | Date) => {
+  const base = moment(date).startOf("day")
+  const weekday = base.isoWeekday()
+
+  if (weekday === 1) {
+    return base
+  }
+
+  const daysUntilMonday = (8 - weekday) % 7 || 7
+
+  return base.add(daysUntilMonday, "day")
+}
+
+const normalizeMetadata = (metadata?: unknown) => {
+  if (metadata === null || typeof metadata === "undefined") {
+    return {}
+  }
+
+  if (typeof metadata === "string") {
+    try {
+      const parsed = JSON.parse(metadata)
+      return typeof parsed === "object" && parsed !== null ? parsed : { raw: metadata }
+    } catch (error) {
+      return { raw: metadata }
+    }
+  }
+
+  if (typeof metadata === "object") {
+    return metadata as Record<string, unknown>
+  }
+
+  return {}
+}
 
 class SubscriptionModuleService extends MedusaService({
   Subscription,
   SubscriptionItem,
 }) {
-  // @ts-expect-error
+  // @ts-ignore
   async createSubscriptions(
     data: CreateSubscriptionData | CreateSubscriptionData[]
   ): Promise<SubscriptionData[]> {
@@ -25,57 +61,51 @@ class SubscriptionModuleService extends MedusaService({
         const subscriptionDate = subscription.subscription_date || new Date()
         const expirationDate = this.getExpirationDate({
           subscription_date: subscriptionDate,
-          interval: subscription.interval,
           period: subscription.period
         })
 
-        // Create the subscription first
-        const createdSubscription = await super.createSubscriptions({
+        // Create the subscription first without items
+        const subscriptionData = {
           ...subscription,
           subscription_date: subscriptionDate,
           last_order_date: subscriptionDate,
           next_order_date: this.getNextOrderDate({
             last_order_date: subscriptionDate,
-            expiration_date: expirationDate,
-            interval: subscription.interval,
-            period: subscription.period
+            expiration_date: expirationDate
           }),
           expiration_date: expirationDate,
-          metadata: subscription.metadata || {}
-        })
-        // console.log('createdSubscription', JSON.stringify(createdSubscription, null, 2))
+          metadata: normalizeMetadata(subscription.metadata)
+        }
+
+        // Remove items from the data as we'll handle them separately
+        const { items, ...subscriptionWithoutItems } = subscriptionData
+
+        const createdSubscription = await super.createSubscriptions([subscriptionWithoutItems])
+        const subscriptionId = createdSubscription[0].id
 
         // If subscription items are provided, create them
-        if (subscription.items && subscription.items.length > 0) {
+        if (items && items.length > 0) {
           try {
-            // First remove any existing items to avoid conflicts
-            // await this.removeSubscriptionItems(createdSubscription.id)
-            
             const subscriptionItems = await Promise.all(
-              subscription.items.map(async (item) => {
+              items.map(async (item) => {
                 return await this.createSubscriptionItem({
-                  subscription: createdSubscription.id,
+                  subscription: subscriptionId,
                   variant_id: item.variant_id,
                   title: item.title,
                   quantity: item.quantity,
                   unit_price: item.unit_price,
-                  metadata: item.metadata || {}
+                  metadata: normalizeMetadata(item.metadata)
                 })
               })
             )
-
-            // Attach items to the subscription
-            // await this.updateSubscription(createdSubscription.id, {
-            //   items: subscriptionItems
-            // })
           } catch (error) {
             // If there's an error creating items, cancel the subscription
-            await this.cancelSubscriptions(createdSubscription.id)
+            await this.cancelSubscriptions(subscriptionId)
             throw error
           }
         }
 
-        return createdSubscription
+        return createdSubscription[0]
       })
     )
     
@@ -85,25 +115,25 @@ class SubscriptionModuleService extends MedusaService({
   async createSubscriptionItem(data: CreateSubscriptionItemData) {
     return await super.createSubscriptionItems({
       ...data,
-      metadata: data.metadata || {}
+      metadata: normalizeMetadata(data.metadata)
     })
   }
 
-  async recordNewSubscriptionOrder(id: string): Promise<SubscriptionData[]> {
+  async recordNewSubscriptionOrder(id: string): Promise<SubscriptionData> {
     const subscription = await this.retrieveSubscription(id)
 
     const orderDate = new Date()
 
-    return await this.updateSubscriptions({
+    const updated = await this.updateSubscriptions({
       id,
       last_order_date: orderDate,
       next_order_date: this.getNextOrderDate({
         last_order_date: orderDate,
         expiration_date: subscription.expiration_date,
-        interval: subscription.interval,
-        period: subscription.period
       })
     })
+
+    return Array.isArray(updated) ? updated[0] : updated
   }
 
   async expireSubscription(id: string | string[]): Promise<SubscriptionData[]> {
@@ -138,177 +168,125 @@ class SubscriptionModuleService extends MedusaService({
   getNextOrderDate({
     last_order_date,
     expiration_date,
-    interval,
-    period
   }: {
     last_order_date: Date
     expiration_date: Date
-    interval: SubscriptionInterval,
-    period: number
   }): Date | null {
-    const nextOrderDate = moment(last_order_date)
-      .add(
-        period, 
-        interval === SubscriptionInterval.WEEKLY ? 
-          "week" : "month"
-      )
+    const base = moment(last_order_date).add(RENEWAL_INTERVAL_WEEKS, "week")
+    const nextMonday = alignToNextMonday(base)
+
+    if (!expiration_date) {
+      return nextMonday.toDate()
+    }
+
     const expirationMomentDate = moment(expiration_date)
 
-    // if next order date is after the expiration date, return
-    // null. Otherwise, return the next order date.
-    return nextOrderDate.isAfter(expirationMomentDate) ? 
-      null : nextOrderDate.toDate()
+    return nextMonday.isAfter(expirationMomentDate)
+      ? null
+      : nextMonday.toDate()
   }
 
   getExpirationDate({
     subscription_date,
-    interval,
     period
   }: {
     subscription_date: Date,
-    interval: SubscriptionInterval,
     period: number
   }) {
-    return moment(subscription_date)
-      .add(
-        period,
-        interval === SubscriptionInterval.WEEKLY ?
-          "week" : "month"
-      ).toDate()
+    const cycles = Math.max(period || 0, 1)
+    const base = moment(subscription_date).add(
+      cycles * RENEWAL_INTERVAL_WEEKS,
+      "week"
+    )
+
+    return alignToNextMonday(base).toDate()
   }
 
   async updateSubscription(
     id: string,
-    data: Partial<SubscriptionData>
+    data: Partial<Omit<SubscriptionData, "items">> & {
+      items?: SubscriptionItemInput[]
+    }
   ): Promise<SubscriptionData> {
-    // If we're updating items, we need to handle it specially
-    console.log('data', JSON.stringify(data, null, 2))
-    
-    // Get current subscription to check for interval/period changes
     const currentSubscription = await this.getSubscription(id)
-    
-    // If interval or period is changing, recalculate dates
-    if (data.interval || data.period) {
-      const subscriptionDate = currentSubscription.subscription_date
-      const lastOrderDate = currentSubscription.last_order_date
-      
-      // Calculate new expiration date
+
+    const { items, ...rest } = data
+
+    if (rest.interval || rest.period) {
       const expirationDate = this.getExpirationDate({
-        subscription_date: subscriptionDate,
-        interval: data.interval || currentSubscription.interval,
-        period: data.period || currentSubscription.period
+        subscription_date: currentSubscription.subscription_date,
+        period: rest.period || currentSubscription.period
       })
 
-      // Calculate new next order date
       const nextOrderDate = this.getNextOrderDate({
-        last_order_date: lastOrderDate,
-        expiration_date: expirationDate,
-        interval: data.interval || currentSubscription.interval,
-        period: data.period || currentSubscription.period
+        last_order_date: currentSubscription.last_order_date,
+        expiration_date: expirationDate
       })
 
-      // Add these to the update data
-      data.expiration_date = expirationDate
-      data.next_order_date = nextOrderDate
+      rest.expiration_date = expirationDate
+      rest.next_order_date = nextOrderDate
+    }
+
+    if (Array.isArray(items)) {
+      await this.replaceSubscriptionItems(id, items)
+    }
+
+    const updatePayload = Object.fromEntries(
+      Object.entries({
+        ...rest,
+        metadata: rest.metadata
+      }).filter(([, value]) => typeof value !== "undefined")
+    )
+
+    if (updatePayload.metadata) {
+      updatePayload.metadata = normalizeMetadata(updatePayload.metadata)
     }
     
-    if (data.items) {
-      try {
-        // First remove existing items
-        await this.removeSubscriptionItems(id)
-        console.log('removed items')
-        
-        // Then create new items
-        const subscriptionItems = await Promise.all(
-          data.items.map(async (item) => {
-            return await this.createSubscriptionItem({
-              subscription: id,
-              variant_id: item.variant_id,
-              title: item.title,
-              quantity: item.quantity,
-              unit_price: item.unit_price,
-              metadata: item.metadata || {}
-            })
-          })
-        )
-        console.log('subscriptionItems', JSON.stringify(subscriptionItems, null, 2))
-
-        // Update the subscription with the new items
-        const result = await this.updateSubscriptions({
-          id,
-          interval: data.interval,
-          period: data.period,
-          expiration_date: data.expiration_date,
-          next_order_date: data.next_order_date,
-          metadata: data.metadata || currentSubscription.metadata
-        })
-        console.log('result', JSON.stringify(result, null, 2))
-        return result[0]
-      } catch (error) {
-        // If we get an error about item already existing, it might be because
-        // the item was actually created successfully but the update failed
-        // In this case, we can try to retrieve the subscription
-        if (error.message?.includes('already exists')) {
-          return await this.getSubscription(id)
-        }
-        throw error
-      }
+    if (!updatePayload.metadata) {
+      updatePayload.metadata = currentSubscription.metadata
     }
 
-    // For non-items updates, proceed as normal
-    const result = await this.updateSubscriptions({
+    if (!Object.keys(updatePayload).length) {
+      return await this.getSubscription(id)
+    }
+
+    const updated = await this.updateSubscriptions({
       id,
-      interval: data.interval,
-      period: data.period,
-      expiration_date: data.expiration_date,
-      next_order_date: data.next_order_date,
-      metadata: data.metadata || currentSubscription.metadata
+      ...updatePayload
     })
-    console.log('result', JSON.stringify(result, null, 2))
-    return result[0]
+
+    return Array.isArray(updated) ? updated[0] : updated
   }
 
   async replaceSubscriptionItems(
     subscriptionId: string, 
-    items: CreateSubscriptionItemData[]
+    items: SubscriptionItemInput[]
   ): Promise<SubscriptionData> {
     // Delete existing items
     await this.removeSubscriptionItems(subscriptionId)
     
     // Create new items
-    const subscriptionItems = await Promise.all(
+    await Promise.all(
       items.map(async (item) => {
-        return await this.createSubscriptionItem({
+        await this.createSubscriptionItem({
           subscription: subscriptionId,
           variant_id: item.variant_id,
           title: item.title,
           quantity: item.quantity,
           unit_price: item.unit_price,
-          metadata: item.metadata || {}
+          metadata: normalizeMetadata(item.metadata)
         })
       })
     )
 
-    // Update subscription with new items
-    return await this.updateSubscription(subscriptionId, {
-      items: subscriptionItems
-    })
+    return await this.getSubscription(subscriptionId)
   }
 
   async removeSubscriptionItems(
     subscriptionId: string
   ): Promise<void> {
-    console.log('removing items')
     await super.deleteSubscriptionItems({
       subscription: subscriptionId
-    })
-    
-    // Update subscription to reflect empty items directly using updateSubscriptions
-    await this.updateSubscriptions({
-      selector: { id: subscriptionId },
-      data: {
-        items: []
-      }
     })
   }
 

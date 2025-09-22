@@ -46,6 +46,19 @@ const createSubscriptionStep = createStep(
       //     }
       //   })
   
+      const cartId = subscription_data.metadata?.cart_id as string | undefined
+
+      if (cartId) {
+        linkDefs.push({
+          [SUBSCRIPTION_MODULE]: {
+            subscription_id: subscription[0].id
+          },
+          [Modules.CART]: {
+            cart_id: cartId
+          }
+        })
+      }
+
       if (customer_id) {
         linkDefs.push({
           [SUBSCRIPTION_MODULE]: {
