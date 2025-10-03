@@ -74,7 +74,11 @@ npx medusa plugin:db:generate
 npx medusa plugin:develop
 
 4. On Medusa Main Project
+npx medusa plugin:add @zaamx/medusa-subscriptions
+
+1. On Medusa Main Project
 npx medusa db:migrate
+
 
 5. Para publicar cambiar numero de version
 npx medusa plugin:build 
