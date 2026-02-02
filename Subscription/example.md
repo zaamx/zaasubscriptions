@@ -31,7 +31,7 @@ This guide provides an example of an approach to implement subscriptions. You're
 
 Start by installing the Medusa application on your machine with the following command:
 
-```bash
+```bash npx2yarnExec
 npx create-medusa-app@latest
 ```
 
@@ -320,7 +320,7 @@ This defines a list link to the `Order` data model since a subscription has mult
 
 To create a table for the `Subscription` data model in the database, start by generating the migrations for the Subscription Module with the following command:
 
-```bash
+```bash npx2yarn
 npx medusa db:generate subscriptionModuleService
 ```
 
@@ -328,7 +328,7 @@ This generates a migration in the `src/modules/subscriptions/migrations` directo
 
 Then, to reflect the migration and links in the database, run the following command:
 
-```bash
+```bash npx2yarn
 npx medusa db:migrate
 ```
 
@@ -558,7 +558,7 @@ const createSubscriptionStep = createStep(
     }, {
       subscription: subscription[0],
     })
-  }, async ({ subscription }, { container }) => {
+  }, async (data, { container }) => {
     // TODO implement compensation
   }
 )
@@ -612,10 +612,13 @@ This adds links between:
 The step also has a compensation function to undo the stepâ€™s changes if an error occurs. So, replace the second `TODO` with the following:
 
 ```ts title="src/workflows/create-subscription/steps/create-subscription.ts"
+if (!data) {
+  return
+}
 const subscriptionModuleService: SubscriptionModuleService = 
-    container.resolve(SUBSCRIPTION_MODULE)
+  container.resolve(SUBSCRIPTION_MODULE)
 
-await subscriptionModuleService.cancelSubscriptions(subscription.id)
+await subscriptionModuleService.cancelSubscriptions(data.subscription.id)
 ```
 
 The compensation function receives the subscription as a parameter. It cancels the subscription.
@@ -628,6 +631,9 @@ Create the file `src/workflows/create-subscription/index.ts` with the following 
 import { 
   createWorkflow,
   WorkflowResponse,
+  useQueryGraphStep,
+  acquireLockStep,
+  releaseLockStep,
 } from "@medusajs/framework/workflows-sdk"
 import { 
   createRemoteLinkStep,
@@ -650,6 +656,11 @@ type WorkflowInput = {
 const createSubscriptionWorkflow = createWorkflow(
   "create-subscription",
   (input: WorkflowInput) => {
+    acquireLockStep({
+      key: input.cart_id,
+      timeout: 2,
+      ttl: 10,
+    })
     const { id } = completeCartWorkflow.runAsStep({
       input: {
         id: input.cart_id,
@@ -711,14 +722,34 @@ const createSubscriptionWorkflow = createWorkflow(
       },
     })
 
-    const { subscription, linkDefs } = createSubscriptionStep({
-      cart_id: input.cart_id,
-      order_id: orders[0].id,
-      customer_id: orders[0].customer_id,
-      subscription_data: input.subscription_data,
+    const { data: existingLinks } = useQueryGraphStep({
+      entity: subscriptionOrderLink.entryPoint,
+      fields: ["subscription.id"],
+      filters: { order_id: orders[0].id },
+    }).config({ name: "retrieve-existing-links" })
+
+    const subscription = when(
+      "create-subscription-condition",
+      { existingLinks },
+      (data) => data.existingLinks.length === 0
+    )
+    .then(() => {
+
+      const { subscription, linkDefs } = createSubscriptionStep({
+        cart_id: input.cart_id,
+        order_id: orders[0].id,
+        customer_id: orders[0].customer_id!,
+        subscription_data: input.subscription_data,
+      })
+  
+      createRemoteLinkStep(linkDefs)
+
+      return subscription
     })
 
-    createRemoteLinkStep(linkDefs)
+    releaseLockStep({
+      key: input.cart_id,
+    })
 
     return new WorkflowResponse({
       subscription: subscription,
@@ -732,10 +763,14 @@ export default createSubscriptionWorkflow
 
 This workflow accepts the cartâ€™s ID, along with the subscription details. It executes the following steps:
 
-1. `completeCartWorkflow` from `@medusajs/medusa/core-flows` that completes a cart and creates an order.
-2. `useQueryGraphStep` from `@medusajs/medusa/core-flows` to retrieve the order's details. [Query](https://docs.medusajs.com/learn/fundamentals/module-links/query) is a tool that allows you to retrieve data across modules.
-3. `createSubscriptionStep`, which is the step you created previously.
-4. `createRemoteLinkStep` from `@medusajs/medusa/core-flows`, which accepts links to create. These links are in the `linkDefs` array returned by the previous step.
+1. [acquireLockStep](https://docs.medusajs.com/references/medusa-workflows/steps/acquireLockStep) to acquire a lock on the cart to prevent race conditions.
+2. [completeCartWorkflow](https://docs.medusajs.com/references/medusa-workflows/completeCartWorkflow) that completes a cart and creates an order.
+3. [useQueryGraphStep](https://docs.medusajs.com/references/helper-steps/useQueryGraphStep) to retrieve the order's details. [Query](https://docs.medusajs.com/learn/fundamentals/module-links/query) is a tool that allows you to retrieve data across modules.
+4. [useQueryGraphStep](https://docs.medusajs.com/references/helper-steps/useQueryGraphStep) again to check if a subscription already exists for the order. This is necessary to ensure idempotency in case the workflow is retried.
+5. Use `when` to check if a subscription already exists for the order. If not, it executes the next steps:
+   1. `createSubscriptionStep`, which is the step you created previously.
+   2. `createRemoteLinkStep` which accepts links to create. These links are in the `linkDefs` array returned by the previous step.
+6. [releaseLockStep](https://docs.medusajs.com/references/medusa-workflows/steps/releaseLockStep) to release the lock on the cart.
 
 The workflow returns the created subscription and order.
 
@@ -767,6 +802,7 @@ import {
   MedusaError,
 } from "@medusajs/framework/utils"
 import createSubscriptionWorkflow from "../../../../../workflows/create-subscription"
+import { SubscriptionInterval } from "../../../../../modules/subscription/types"
 
 export const POST = async (
   req: MedusaRequest,
@@ -799,15 +835,15 @@ export const POST = async (
     input: {
       cart_id: req.params.id,
       subscription_data: {
-        interval: metadata.subscription_interval,
-        period: metadata.subscription_period,
+        interval: metadata.subscription_interval as SubscriptionInterval,
+        period: metadata.subscription_period as number,
       },
     },
   })
 
   res.json({
     type: "order",
-    ...result,
+    order: result.order,
   })
 }
 ```
@@ -816,7 +852,7 @@ Since the file exports a `POST` function, you're exposing a `POST` API route at 
 
 In the route handler function, you retrieve the cart to access it's `metadata` property. If the subscription details aren't stored there, you throw an error.
 
-Then, you use the `createSubscriptionWorkflow` you created to create the order, and return the created order and subscription in the response.
+Then, you use the `createSubscriptionWorkflow` you created to create the order, and return the created order in the response.
 
 In the next step, you'll customize the Next.js Starter Storefront, allowing you to test out the subscription feature.
 
@@ -850,6 +886,7 @@ In this step, you'll customize the checkout flow in the [Next.js Starter storefr
 
 1. Add a subscription step to the checkout flow.
 2. Pass the additional data that Stripe requires to later capture the payment when the subscription renews, as explained in the [Payment Flow Overview](#intermission-payment-flow-overview).
+3. Change the complete cart action to use the custom API route you created in the previous step.
 
 ### Add Subscription Step
 
@@ -1084,6 +1121,30 @@ If you're integrating with a custom payment provider, you can instead pass the r
 
 The payment method can now be used later to capture the payment when the subscription renews.
 
+### Change Complete Cart Action
+
+Finally, you need to change the complete cart action to use the custom API route you created in the previous step.
+
+In `src/lib/data/cart.ts`, find the `placeOrder` function and change the `await sdk.store.cart.complete` call to the following:
+
+```ts title="src/lib/data/cart.ts" badgeLabel="Storefront" badgeColor="orange"
+const cartRes = await sdk.client.fetch<{
+  type: "cart"
+  cart: HttpTypes.StoreCart
+} | {
+  type: "order"
+  order: HttpTypes.StoreOrder
+}>(
+  `/store/carts/${id}/subscribe`,
+  {
+    method: "POST",
+    headers,
+  }
+)
+```
+
+You change the request to send a `POST` request to the `/store/carts/[id]/subscribe` endpoint you created earlier. You can keep the rest of the `placeOrder` function as is.
+
 ### Test Cart Completion and Subscription Creation
 
 To test out the cart completion flow:
@@ -1094,13 +1155,13 @@ To test out the cart completion flow:
 npm run dev
 ```
 
-2. In the Next.js Starter's directory, run the following command to start the storefront:
+1. In the Next.js Starter's directory, run the following command to start the storefront:
 
 ```bash npm2yarn
 npm run dev
 ```
 
-3. Add a product to the cart and place an order. During checkout, you'll see a Subscription Details step to fill out the interval and period.
+1. Add a product to the cart and place an order. During checkout, you'll see a Subscription Details step to fill out the interval and period.
 
 ***
 
@@ -1132,7 +1193,7 @@ export const GET = async (
   
   const { 
     data: subscriptions,
-    metadata: { count, take, skip },
+    metadata: { count, take, skip } = {},
   } = await query.graph({
     entity: "subscription",
     ...req.queryConfig,
@@ -1470,7 +1531,7 @@ const SubscriptionsPage = () => {
         <DataTable.Toolbar>
           <Heading level="h1">Subscriptions</Heading>
         </DataTable.Toolbar>
-				<DataTable.Table />
+    <DataTable.Table />
         {/** This component will render the pagination controls **/}
         <DataTable.Pagination />
       </DataTable>
@@ -1611,7 +1672,7 @@ import { AccountHolderDTO, CustomerDTO, PaymentMethodDTO } from "@medusajs/frame
 import { createStep, StepResponse } from "@medusajs/framework/workflows-sdk"
 
 export interface GetPaymentMethodStepInput {
-  customer: CustomerDTO & {
+  customer?: CustomerDTO & {
     account_holder: AccountHolderDTO
   }
 }
@@ -1636,7 +1697,7 @@ You create a `getLatestPaymentMethod` function that receives an array of payment
 
 Then, you create the `getPaymentMethodStep` that receives the customer's data and account holder as an input.
 
-Next, you'll add the implemenation of the step. Replace `getPaymentMethodStep` with the following:
+Next, you'll add the implementation of the step. Replace `getPaymentMethodStep` with the following:
 
 ```tsx title="src/workflows/create-subscription-order/steps/get-payment-method.ts"
 export const getPaymentMethodStep = createStep(
@@ -1644,7 +1705,7 @@ export const getPaymentMethodStep = createStep(
   async ({ customer }: GetPaymentMethodStepInput, { container }) => {
     const paymentModuleService = container.resolve(Modules.PAYMENT)
 
-    if (!customer.account_holder) {
+    if (!customer?.account_holder) {
       throw new MedusaError(
         MedusaError.Types.INVALID_DATA,
         "No account holder found for the customer while retrieving payment method"
@@ -1701,7 +1762,7 @@ import { createOrderWorkflow } from "@medusajs/medusa/core-flows"
 import { SubscriptionData } from "../../../modules/subscription/types"
 import { SUBSCRIPTION_MODULE } from "../../../modules/subscription"
 
-type StepInput = {
+export type CreateSubscriptionOrderStepInput = {
   subscription: SubscriptionData
   cart: CartWorkflowDTO
   payment_collection: PaymentCollectionDTO
@@ -1715,7 +1776,7 @@ const createSubscriptionOrderStep = createStep(
   "create-subscription-order",
   async ({ 
     subscription, cart, payment_collection,
-  }: StepInput, 
+  }: CreateSubscriptionOrderStepInput, 
   { container, context }) => {
     const linkDefs: LinkDefinition[] = []
 
@@ -1734,7 +1795,7 @@ const createSubscriptionOrderStep = createStep(
       order,
     })
   },
-  async ({ order }, { container }) => {
+  async (data, { container }) => {
     // TODO add compensation function
   }
 )
@@ -1765,20 +1826,20 @@ function getOrderData(cart: CartWorkflowDTO) {
       id: null,
     },
     items: cart.items,
-    shipping_methods: cart.shipping_methods.map((method) => ({
+    shipping_methods: cart.shipping_methods?.map((method) => ({
       name: method.name,
       amount: method.amount,
       is_tax_inclusive: method.is_tax_inclusive,
       shipping_option_id: method.shipping_option_id,
       data: method.data,
-      tax_lines: method.tax_lines.map((taxLine) => ({
+      tax_lines: method.tax_lines?.map((taxLine) => ({
         description: taxLine.description,
         tax_rate_id: taxLine.tax_rate_id,
         code: taxLine.code,
         rate: taxLine.rate,
         provider_id: taxLine.provider_id,
       })),
-      adjustments: method.adjustments.map((adjustment) => ({
+      adjustments: method.adjustments?.map((adjustment) => ({
         code: adjustment.code,
         amount: adjustment.amount,
         description: adjustment.description,
@@ -1818,11 +1879,14 @@ This adds links to be created into the `linkDefs` array between the new order an
 Finally, replace the `TODO` in the compensation function to cancel the order in case of an error:
 
 ```ts title="src/workflows/create-subscription-order/steps/create-subscription-order.ts"
+if (!data) {
+  return
+}
 const orderModuleService: IOrderModuleService = container.resolve(
   Modules.ORDER
 )
 
-await orderModuleService.cancel(order.id)
+await orderModuleService.cancel(data.order.id)
 ```
 
 ### Create updateSubscriptionStep (Ninth Step)
@@ -1896,7 +1960,7 @@ const updateSubscriptionStep = createStep(
     })
   },
   async ({ 
-    prev_data,
+    data,
   }, { container }) => {
     // TODO add compensation
   }
@@ -1912,15 +1976,18 @@ Before updating the subscription, the step retrieves the old data and passes it 
 So, replace the `TODO` in the compensation function with the following:
 
 ```ts title="src/workflows/create-subscription-order/steps/update-subscription.ts"
+if (!data) {
+  return
+}
 const subscriptionModuleService: SubscriptionModuleService = 
   container.resolve(
     SUBSCRIPTION_MODULE
   )
 
 await subscriptionModuleService.updateSubscriptions({
-  id: prev_data.id,
-  last_order_date: prev_data.last_order_date,
-  next_order_date: prev_data.next_order_date,
+  id: data.prev_data.id,
+  last_order_date: data.prev_data.last_order_date,
+  next_order_date: data.prev_data.next_order_date,
 })
 ```
 
@@ -1930,7 +1997,7 @@ This updates the subscriptionâ€™s `last_order_date` and `next_order_date` p
 
 Finally, create the file `src/workflows/create-subscription-order/index.ts` with the following content:
 
-```ts title="src/workflows/create-subscription-order/index.ts" highlights={createSubscriptionOrderWorkflowHighlights} collapsibleLines="1-18" expandMoreLabel="Show Imports"
+```ts title="src/workflows/create-subscription-order/index.ts" highlights={createSubscriptionOrderWorkflowHighlights} collapsibleLines="1-23" expandMoreLabel="Show Imports"
 import { createWorkflow, transform, WorkflowResponse } from "@medusajs/framework/workflows-sdk"
 import { 
   useQueryGraphStep,
@@ -1945,9 +2012,14 @@ import {
   authorizePaymentSessionStep,
   createPaymentCollectionsStep,
 } from "@medusajs/medusa/core-flows"
-import createSubscriptionOrderStep from "./steps/create-subscription-order"
+import createSubscriptionOrderStep, { 
+  CreateSubscriptionOrderStepInput,
+} from "./steps/create-subscription-order"
 import updateSubscriptionStep from "./steps/update-subscription"
-import { getPaymentMethodStep } from "./steps/get-payment-method"
+import { 
+  getPaymentMethodStep, 
+  GetPaymentMethodStepInput,
+} from "./steps/get-payment-method"
 
 type WorkflowInput = {
   subscription: SubscriptionData
@@ -1987,9 +2059,9 @@ const createSubscriptionOrderWorkflow = createWorkflow(
     }, (data) => {
       const cart = data.subscriptions[0].cart
       return {
-        currency_code: cart.currency_code,
-        amount: cart.payment_collection.amount,
-        metadata: cart.payment_collection.metadata,
+        currency_code: cart?.currency_code || "",
+        amount: cart?.payment_collection?.amount || 0,
+        metadata: cart?.payment_collection?.metadata || undefined,
       }
     })
 
@@ -2009,7 +2081,7 @@ const createSubscriptionOrderWorkflow = createWorkflow(
       return {
         payment_collection_id: data.payment_collection.id,
         provider_id: "pp_stripe_stripe",
-        customer_id: data.subscriptions[0].cart.customer.id,
+        customer_id: data.subscriptions[0].cart?.customer?.id,
         data: {
           payment_method: data.defaultPaymentMethod.id,
           off_session: true,
@@ -2032,7 +2104,7 @@ const createSubscriptionOrderWorkflow = createWorkflow(
       subscription: input.subscription,
       cart: carts[0],
       payment_collection,
-    })
+    } as unknown as CreateSubscriptionOrderStepInput)
 
     createRemoteLinkStep(linkDefs)
 
