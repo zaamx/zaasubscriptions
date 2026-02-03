@@ -11,10 +11,13 @@ This document explains how to install, configure, and operate the updated subscr
 ## Installation & Build
 
 1. **Install the plugin package** (local workspace example):
+
    ```bash
    yarn workspace @zaamx/medusa-subscriptions build
    ```
+
 2. **Register the plugin** in your Medusa app’s `medusa-config.ts`:
+
    ```ts
    modules: [
      // ... other modules
@@ -24,12 +27,16 @@ This document explains how to install, configure, and operate the updated subscr
      },
    ]
    ```
+
 3. **Generate & run database migrations** (from the plugin workspace):
+
    ```bash
    yarn medusa plugin:db:generate
    yarn medusa plugin:db:migrate
    ```
+
    Then run migrations in the Medusa project:
+
    ```bash
    yarn medusa db:migrate
    ```
@@ -163,9 +170,6 @@ curl -X DELETE 'http://localhost:9000/store/customers/me/subscriptions/01JMX1H88
 
 The subscription status will transition to `canceled` and `next_order_date` is cleared.
 
-
-
-
 ## Renewal Workflow
 
 Renewals are driven by the `create-subscription-order` workflow which performs the following steps:
@@ -223,3 +227,97 @@ const { result } = await createSubscriptionOrderWorkflow(scope).run({
 ## Summary
 
 With the plugin configured, subscriptions renew every four weeks on Mondays, re-using the exact item blueprint defined at creation time. Keep the cart linkage and payment method context intact, schedule the provided jobs, and the workflow will handle the rest.
+
+# Storefront Integration Guide: ZaaSubscriptions
+
+This guide details how to integrate the subscription functionality into your storefront using the Medusa JS SDK or standard fetch requests.
+
+## Prerequisites
+
+- **Authenticated Customer**: All subscription endpoints require an authenticated customer session (`Authorization: Bearer <token>`).
+- **Completed Cart**: Subscriptions are typically created *after* a successful partial checkout or by linking to an existing cart that contains the shipping/billing details.
+
+## 1. Creating a Subscription
+
+To create a subscription, you must POST to `/store/customers/me/subscriptions`.
+
+### Payload Requirements
+
+- **items**: Array of items to subscribe to.
+- **interval**: Must be passed (e.g., `'weekly'`) to satisfy schema, though the backend enforces the 4-week Monday rule.
+- **period**: Number of cycles (duration).
+- **metadata.cart_id**: **CRITICAL**. You must link the subscription to the `cart_id` used for the initial transaction. The system clones address and shipping info from this cart.
+- **metadata.payment_provider_id**: (Optional) e.g., `pp_stripe_stripe`.
+
+### Example (Medusa JS SDK v2 / Custom Fetch)
+
+```javascript
+import Medusa from "@medusajs/medusa-js"
+const medusa = new Medusa({ baseUrl: BACKEND_URL, maxRetries: 3 })
+
+async function createSubscription(cartId, items, token) {
+  const { auth_token } = await medusa.auth.authenticate() // Or get token from state
+
+  const response = await fetch(`${BACKEND_URL}/store/customers/me/subscriptions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token || auth_token}`,
+    },
+    body: JSON.stringify({
+      interval: "weekly", // Required by schema, overridden by logic
+      period: 6, // 6 cycles of 4 weeks
+      items: items.map(item => ({
+        variant_id: item.variant_id,
+        title: item.title,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        metadata: item.metadata
+      })),
+      metadata: {
+        cart_id: cartId, // REQUIRED for renewal orders
+        payment_provider_id: "pp_stripe_stripe"
+      }
+    })
+  })
+
+  return await response.json()
+}
+```
+
+## 2. Updating Subscription Items
+
+Users can change the items in their subscription (e.g., upgrade quantity, swap products) using the `PUT` endpoint.
+
+### How it works
+
+The `PUT` request replaces the **entire** list of items. You cannot "patch" (add one item) without sending the existing ones.
+
+### Endpoint
+
+`PUT /store/customers/me/subscriptions/:id`
+
+### Example Code
+
+```javascript
+async function updateSubscriptionItems(subscriptionId, newItemsArray, token) {
+  const response = await fetch(`${BACKEND_URL}/store/customers/me/subscriptions/${subscriptionId}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      items: newItemsArray // This array REPLACES the old one entirely
+    })
+  })
+
+  return await response.json()
+}
+```
+
+## 3. Important Notes for Frontend Devs
+
+1. **Address Updates**: Changing a usage-address in the customer profile **does NOT** automatically update the subscription. The subscription is locked to the address in the linked `cart_id`.
+2. **Pricing**: The `unit_price` sent in the `items` array is what will be charged. If you want to support price updates, you must fetch the fresh price from the backend before calling update.
+3. **Validation**: Ensure `metadata` on items is serializable JSON.
