@@ -53,10 +53,30 @@ export default async function createSubscriptionOrdersJob(
             `Created order ${result.order.id} for subscription ${subscription.id}`
           )
         } catch (error) {
-          logger.error(
-            `Failed to create order for subscription ${subscription.id}`,
-            error
-          )
+          const currentMetadata = (subscription.metadata as Record<string, unknown>) || {}
+          const retryCount = (currentMetadata.retry_count as number) || 0
+
+          if (retryCount < 5) {
+            const nextRetryDate = moment().add(1, "days").toDate()
+            const nextRetryCount = retryCount + 1
+
+            await subscriptionModuleService.updateSubscription(subscription.id, {
+              next_order_date: nextRetryDate,
+              metadata: {
+                ...currentMetadata,
+                retry_count: nextRetryCount,
+              },
+            })
+
+            logger.info(
+              `Payment failed for subscription ${subscription.id}. Scheduling retry ${nextRetryCount}/5 for ${nextRetryDate}`
+            )
+          } else {
+            logger.error(
+              `Failed to create order for subscription ${subscription.id}. Max retries reached.`,
+              error
+            )
+          }
         }
       })
     )

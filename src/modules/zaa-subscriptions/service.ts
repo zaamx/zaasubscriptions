@@ -1,9 +1,9 @@
 import { MedusaService } from "@medusajs/framework/utils"
 import Subscription from "./models/subscription";
 import SubscriptionItem from "./models/subscription-item";
-import { 
-  CreateSubscriptionData, 
-  SubscriptionData, 
+import {
+  CreateSubscriptionData,
+  SubscriptionData,
   SubscriptionStatus,
   CreateSubscriptionItemData,
   SubscriptionItemInput
@@ -108,7 +108,7 @@ class SubscriptionModuleService extends MedusaService({
         return createdSubscription[0]
       })
     )
-    
+
     return subscriptions
   }
 
@@ -124,13 +124,19 @@ class SubscriptionModuleService extends MedusaService({
 
     const orderDate = new Date()
 
+    const metadata = normalizeMetadata(subscription.metadata)
+    if (metadata.retry_count) {
+      delete metadata.retry_count
+    }
+
     const updated = await this.updateSubscriptions({
       id,
       last_order_date: orderDate,
       next_order_date: this.getNextOrderDate({
         last_order_date: orderDate,
         expiration_date: subscription.expiration_date,
-      })
+      }),
+      metadata
     })
 
     return Array.isArray(updated) ? updated[0] : updated
@@ -241,7 +247,7 @@ class SubscriptionModuleService extends MedusaService({
     if (updatePayload.metadata) {
       updatePayload.metadata = normalizeMetadata(updatePayload.metadata)
     }
-    
+
     if (!updatePayload.metadata) {
       updatePayload.metadata = currentSubscription.metadata
     }
@@ -259,12 +265,12 @@ class SubscriptionModuleService extends MedusaService({
   }
 
   async replaceSubscriptionItems(
-    subscriptionId: string, 
+    subscriptionId: string,
     items: SubscriptionItemInput[]
   ): Promise<SubscriptionData> {
     // Delete existing items
     await this.removeSubscriptionItems(subscriptionId)
-    
+
     // Create new items
     await Promise.all(
       items.map(async (item) => {
