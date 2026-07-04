@@ -45,7 +45,7 @@ export default async function createSubscriptionOrdersJob(
         try {
           const { result } = await createSubscriptionOrderWorkflow(container).run({
             input: {
-              subscription,
+              subscription_id: subscription.id,
             },
           })
 

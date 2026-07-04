@@ -1,76 +1,64 @@
-# Zaa Subscriptions Plugin — Usage Guide
+# @zaamx/medusa-subscriptions — Guía de uso
 
-This document explains how to install, configure, and operate the updated subscription workflow for the HCW store. The plugin creates flexible renewals that rebuild orders from stored subscription items and charge the customer every four weeks, always landing on the first Monday after each four-week block.
+## Prerequisitos
 
-## Prerequisites
+- Medusa v2.7.0 o superior
+- PostgreSQL
+- Stripe configurado con soporte de pagos off-session (`setup_future_usage`)
+- El servidor Medusa debe correr con el **worker activo** para que los cron jobs funcionen
 
-- Medusa v2.7.0 or later (matching the versions in `package.json`).
-- PostgreSQL running and accessible to the Medusa server.
-- A payment provider capable of off-session captures (Stripe by default). Each customer must complete a checkout that saves a reusable payment method.
+---
 
-## Installation & Build
+## Instalación
 
-1. **Install the plugin package** (local workspace example):
+```bash
+# En el proyecto Medusa principal
+npx medusa plugin:add @zaamx/medusa-subscriptions
+npx medusa db:migrate
+```
 
-   ```bash
-   yarn workspace @zaamx/medusa-subscriptions build
-   ```
+Registrar en `medusa-config.ts`:
 
-2. **Register the plugin** in your Medusa app’s `medusa-config.ts`:
+```ts
+modules: [
+  {
+    resolve: "@zaamx/medusa-subscriptions",
+    options: {},
+  },
+]
+```
 
-   ```ts
-   modules: [
-     // ... other modules
-     {
-       resolve: "@zaamx/medusa-subscriptions",
-       options: {},
-     },
-   ]
-   ```
+---
 
-3. **Generate & run database migrations** (from the plugin workspace):
+## Conceptos clave
 
-   ```bash
-   yarn medusa plugin:db:generate
-   yarn medusa plugin:db:migrate
-   ```
+| Concepto | Descripción |
+|----------|-------------|
+| **Cadencia** | Siempre cada 4 semanas, fecha alineada al lunes siguiente |
+| **`interval`** | Requerido por el schema (`"weekly"`), pero el backend ignora su valor. Usa siempre `"weekly"` |
+| **`period`** | Número de ciclos antes de expirar. Ej: `6` = 6 renovaciones ≈ 24 semanas |
+| **`items`** | Blueprint de productos almacenado en `SubscriptionItem`. Las renovaciones usan estos items, no la orden original |
+| **`metadata.order_id`** | ID de la orden original del checkout. El workflow de renovación usa esta orden para reutilizar región, dirección, shipping y moneda |
+| **Payment provider** | Stripe por defecto (`pp_stripe_stripe`). Sobreescribir con `metadata.payment_provider_id` |
 
-   Then run migrations in the Medusa project:
+---
 
-   ```bash
-   yarn medusa db:migrate
-   ```
+## Endpoints Store
 
-## Core Concepts
+Todos requieren customer autenticado (`Authorization: Bearer <token>` + `x-publishable-api-key`).
 
-- **Cadence**: renewals always happen every four weeks. Each renewal date is aligned to the first Monday following the four-week window.
-- **Interval**: keep this field set to `"weekly"`. We persist it for compatibility with the starter schema, but the cadence is fixed to the four-week/Monday rule.
-- **Period**: number of renewal cycles you want to run before the subscription expires. For example, `period: 6` means six four-week cycles (roughly 24 weeks) and the subscription will auto-expire after the sixth Monday renewal.
-- **Subscription items**: the order blueprint is stored in `subscription_item`. Renewals are re-created from this model, so no previous order cloning is required.
-- **Cart linkage**: the subscription is linked to the originating cart, allowing the renewal workflow to reuse addresses, shipping, and payment context.
-- **Payment provider**: Stripe is used by default. You can override the provider per subscription using `metadata.payment_provider_id`.
+### Crear suscripción
 
-## Creating a Subscription (Store API)
-
-Endpoint: `POST /store/customers/me/subscriptions`
-
-Request requirements:
-
-- Authenticated customer context (use `/auth/customer/emailpass` first).
-- `items` array describing the products to renew.
-- `metadata.cart_id` referencing the original cart (needed for renewals).
-- Optional `metadata.payment_provider_id` to override the default provider.
-
-Example:
+`POST /store/customers/me/subscriptions`
 
 ```bash
 curl -X POST 'http://localhost:9000/store/customers/me/subscriptions' \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <customer_token>' \
-  -H 'x-publishable-api-key: <publishable_key>' \
-  --data-raw '{
-    "interval": "weekly",  // required by the schema; cadence stays four-week Mondays
-    "period": 6,             // total number of renewal cycles before expiration
+  -H 'x-publishable-api-key: <key>' \
+  -d '{
+    "interval": "weekly",
+    "period": 6,
     "items": [
       {
         "variant_id": "variant_01JMR4J3JDRR57WDE6GTX3QD8Z",
@@ -78,19 +66,19 @@ curl -X POST 'http://localhost:9000/store/customers/me/subscriptions' \
         "quantity": 1,
         "unit_price": 200,
         "metadata": {
-          "thumbnail": "https://mx.hcwellness.net/wp-content/uploads/2024/07/complexgl.png",
-          "description": null
+          "thumbnail": "https://example.com/img.png"
         }
       }
     ],
     "metadata": {
-      "cart_id": "cart_01JMX1H886GD04HQ0Q8BK76GA1",
-      "payment_provider_id": "pp_stripe_stripe"
+      "order_id": "order_01JMX1H886GD04HQ0Q8BK76GA1"
     }
   }'
 ```
 
-Response:
+> `metadata.order_id` es el ID de la orden completada en el checkout. El workflow de renovación usa esa orden como plantilla (región, dirección, shipping, moneda). **Sin este campo, las renovaciones fallarán.**
+
+Respuesta:
 
 ```json
 {
@@ -100,46 +88,56 @@ Response:
     "interval": "weekly",
     "period": 6,
     "subscription_date": "2025-07-04T14:34:07.518Z",
-    "next_order_date": "2025-08-04T05:00:00.000Z",
-    "expiration_date": "2025-10-27T05:00:00.000Z",
-    "items": [ ... ],
-    "metadata": {
-      "cart_id": "cart_01JMX1H886GD04HQ0Q8BK76GA1",
-      "payment_provider_id": "pp_stripe_stripe"
-    }
+    "next_order_date": "2025-08-04T06:00:00.000Z",
+    "expiration_date": "2025-10-27T06:00:00.000Z",
+    "items": [...],
+    "metadata": { "order_id": "order_01JMX1H886GD04HQ0Q8BK76GA1" }
   }
 }
 ```
 
-## Listing & Retrieving Subscriptions
+---
 
-- `GET /store/customers/me/subscriptions` – returns the authenticated customer with their subscriptions.
-- `GET /store/customers/me/subscriptions/:id` – returns a specific subscription (includes items).
+### Listar suscripciones del customer
+
+`GET /store/customers/me/subscriptions`
 
 ```bash
 curl 'http://localhost:9000/store/customers/me/subscriptions' \
-  -H 'Authorization: Bearer <customer_token>' \
-  -H 'x-publishable-api-key: <publishable_key>'
+  -H 'Authorization: Bearer <token>' \
+  -H 'x-publishable-api-key: <key>'
 ```
 
+Respuesta: objeto `customer` con `subscriptions` anidadas.
+
+---
+
+### Obtener suscripción por ID
+
+`GET /store/customers/me/subscriptions/:id`
+
+Solo accesible si la suscripción pertenece al customer autenticado (validación de ownership). Retorna `403` si no.
+
 ```bash
-curl 'http://localhost:9000/store/customers/me/subscriptions/01JMX1H886GD04HQ0Q8BK76GA1' \
-  -H 'Authorization: Bearer <customer_token>' \
-  -H 'x-publishable-api-key: <publishable_key>'
+curl 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
+  -H 'Authorization: Bearer <token>' \
+  -H 'x-publishable-api-key: <key>'
 ```
 
-## Updating a Subscription
+---
 
-Endpoint: `PUT /store/customers/me/subscriptions/:id`
+### Actualizar suscripción
 
-You can adjust the period, metadata, or replace the item blueprint. Pass only the fields you intend to change.
+`PUT /store/customers/me/subscriptions/:id`
+
+Permite cambiar `period`, `metadata` o reemplazar el listado de items (se reemplaza completo, no es patch). Validación de ownership incluida.
 
 ```bash
-curl -X PUT 'http://localhost:9000/store/customers/me/subscriptions/01JMX1H886GD04HQ0Q8BK76GA1' \
+curl -X PUT 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
   -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer <customer_token>' \
-  -H 'x-publishable-api-key: <publishable_key>' \
-  --data-raw '{
+  -H 'Authorization: Bearer <token>' \
+  -H 'x-publishable-api-key: <key>' \
+  -d '{
     "period": 8,
     "items": [
       {
@@ -148,176 +146,228 @@ curl -X PUT 'http://localhost:9000/store/customers/me/subscriptions/01JMX1H886GD
         "quantity": 2,
         "unit_price": 200
       }
-    ],
-    "metadata": {
-      "cart_id": "cart_01JMX1H886GD04HQ0Q8BK76GA1",
-      "note": "Double quantity for future renewals"
-    }
+    ]
   }'
 ```
 
-Updating the period automatically recalculates `next_order_date` and `expiration_date` using the Monday alignment rule.
+---
 
-## Canceling a Subscription
+### Cancelar suscripción
 
-Endpoint: `DELETE /store/customers/me/subscriptions/:id`
+`DELETE /store/customers/me/subscriptions/:id`
+
+Transiciona a `canceled` y limpia `next_order_date`. Validación de ownership incluida.
 
 ```bash
-curl -X DELETE 'http://localhost:9000/store/customers/me/subscriptions/01JMX1H886GD04HQ0Q8BK76GA1' \
-  -H 'Authorization: Bearer <customer_token>' \
-  -H 'x-publishable-api-key: <publishable_key>'
+curl -X DELETE 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
+  -H 'Authorization: Bearer <token>' \
+  -H 'x-publishable-api-key: <key>'
 ```
 
-The subscription status will transition to `canceled` and `next_order_date` is cleared.
+---
 
-## Renewal Workflow
+### Renovar manualmente (cliente)
 
-Renewals are driven by the `create-subscription-order` workflow which performs the following steps:
+`POST /store/customers/me/subscriptions/:id/renew`
 
-1. Loads the subscription, linked cart, customer, and saved blueprint items.
-2. Rebuilds a payment collection and payment session (default Stripe provider).
-3. Creates an order using the stored items and shipping configuration.
-4. Links the new order to both the payment collection and the subscription.
-5. Captures the payment and advances `last_order_date` / `next_order_date`.
+Permite al cliente disparar una renovación inmediata de su suscripción. Valida ownership y ejecuta el workflow completo (cobro + orden + inventario).
 
-### Triggering Renewals Automatically
-
-Two scheduled jobs are provided under `src/jobs`:
-
-- `create-subscription-orders.ts` — runs daily at 01:00, finds active subscriptions with `next_order_date` today, and executes the workflow.
-- `expire-subscription-orders.ts` — runs daily at 01:30, marks subscriptions whose `expiration_date` is today as `expired`.
-
-To enable the jobs, register them in your Medusa project’s job loader (e.g., `src/jobs/index.ts`):
-
-```ts
-import createSubscriptionOrdersJob, { config as createOrdersConfig } from "@zaamx/medusa-subscriptions/src/jobs/create-subscription-orders"
-import expireSubscriptionOrdersJob, { config as expireOrdersConfig } from "@zaamx/medusa-subscriptions/src/jobs/expire-subscription-orders"
-
-export default [
-  {
-    handler: createSubscriptionOrdersJob,
-    config: createOrdersConfig,
-  },
-  {
-    handler: expireSubscriptionOrdersJob,
-    config: expireOrdersConfig,
-  },
-]
+```bash
+curl -X POST 'http://localhost:9000/store/customers/me/subscriptions/01JMX.../renew' \
+  -H 'Authorization: Bearer <token>' \
+  -H 'x-publishable-api-key: <key>'
 ```
 
-Ensure your Medusa instance runs the scheduler (`medusa start` enables scheduled jobs by default). For local testing, you can invoke the workflow manually:
+Respuesta:
 
-```ts
-const { result } = await createSubscriptionOrderWorkflow(scope).run({
-  input: { subscription },
-})
+```json
+{
+  "order": {
+    "id": "order_01KRHFRJYWD1...",
+    "status": "pending",
+    ...
+  }
+}
 ```
 
-## Payment Provider Notes
+---
 
-- Stripe provider ID is `pp_stripe_stripe`. If you use another provider, update `metadata.payment_provider_id` on the subscription or change the default in `create-subscription-order/index.ts`.
-- Customers must have a saved payment method charged off-session. The storefront should capture a payment intent with `setup_future_usage` so the plugin can retrieve the method later.
+## Endpoints Admin
 
-## Error Handling & Troubleshooting
+Requieren admin autenticado (`Authorization: Bearer <admin_token>`).
 
-- **No cart link**: Creation requires `metadata.cart_id`; without it, the renewal workflow will throw `Subscription is not linked to a source cart`.
-- **Missing payment method**: Ensure the customer has an account holder with at least one saved payment method; otherwise, the workflow raises `No saved payment method found`.
-- **Metadata parsing**: Item `metadata` can be JSON or JSON strings. Invalid JSON falls back to `{ raw: <value> }` for observability.
+### Renovar suscripción específica
 
-## Summary
+`POST /admin/subscriptions/:id/renew`
 
-With the plugin configured, subscriptions renew every four weeks on Mondays, re-using the exact item blueprint defined at creation time. Keep the cart linkage and payment method context intact, schedule the provided jobs, and the workflow will handle the rest.
+Renueva cualquier suscripción sin validar ownership. Útil para procesar manualmente las del backlog.
 
-# Storefront Integration Guide: ZaaSubscriptions
+```bash
+curl -X POST 'http://localhost:9000/admin/subscriptions/01JMX.../renew' \
+  -H 'Authorization: Bearer <admin_token>'
+```
 
-This guide details how to integrate the subscription functionality into your storefront using the Medusa JS SDK or standard fetch requests.
+Respuesta:
 
-## Prerequisites
+```json
+{
+  "order": { "id": "order_01KRH...", ... }
+}
+```
 
-- **Authenticated Customer**: All subscription endpoints require an authenticated customer session (`Authorization: Bearer <token>`).
-- **Completed Cart**: Subscriptions are typically created *after* a successful partial checkout or by linking to an existing cart that contains the shipping/billing details.
+---
 
-## 1. Creating a Subscription
+### Procesar renovaciones del día
 
-To create a subscription, you must POST to `/store/customers/me/subscriptions`.
+`POST /admin/subscriptions/process-daily`
 
-### Payload Requirements
+Busca todas las suscripciones activas con `next_order_date = hoy` y ejecuta el workflow de renovación para cada una. Equivalente manual al cron job de las 01:00 AM.
 
-- **items**: Array of items to subscribe to.
-- **interval**: Must be passed (e.g., `'weekly'`) to satisfy schema, though the backend enforces the 4-week Monday rule.
-- **period**: Number of cycles (duration).
-- **metadata.cart_id**: **CRITICAL**. You must link the subscription to the `cart_id` used for the initial transaction. The system clones address and shipping info from this cart.
-- **metadata.payment_provider_id**: (Optional) e.g., `pp_stripe_stripe`.
+```bash
+curl -X POST 'http://localhost:9000/admin/subscriptions/process-daily' \
+  -H 'Authorization: Bearer <admin_token>'
+```
 
-### Example (Medusa JS SDK v2 / Custom Fetch)
+Respuesta:
+
+```json
+{
+  "processed": 28,
+  "succeeded": 26,
+  "failed_count": 2,
+  "failed": [
+    {
+      "subscription_id": "01KNJ...",
+      "error": "No saved payment method found for provider pp_stripe_stripe"
+    }
+  ]
+}
+```
+
+---
+
+## Flujo de renovación automática (cron)
+
+```
+01:00 AM UTC — create-subscription-orders
+  → Busca activas con next_order_date = hoy
+  → Para cada una ejecuta create-subscription-order workflow:
+      1. Lee subscription + items de la BD
+      2. Lee orden original (metadata.order_id) → región, dirección, shipping
+      3. Resuelve account_holder del customer (JOIN en customer_account_holder)
+      4. Obtiene el payment method guardado en Stripe
+      5. Crea payment collection + sesión off-session
+      6. Autoriza el cobro
+      7. Crea la orden de renovación
+      8. Vincula orden ↔ payment_collection y subscription ↔ order
+      9. Captura el pago
+     10. Crea reservas de inventario (best-effort)
+     11. Avanza last_order_date y next_order_date
+  → Si falla: reintenta hasta 5 veces, 1 día de espera entre reintentos
+
+01:30 AM UTC — expire-subscriptions
+  → Busca activas con expiration_date = hoy
+  → Las marca como expired
+```
+
+---
+
+## Configuración del worker (producción)
+
+Los cron jobs requieren que el proceso worker esté activo:
+
+```bash
+# Opción 1: API + scheduler en el mismo proceso
+medusa start
+
+# Opción 2: Procesos separados
+medusa develop          # API
+medusa worker           # worker + scheduler en proceso aparte
+```
+
+En Railway, Render, ECS u otras plataformas: crear un segundo proceso/servicio con el comando `medusa worker`.
+
+---
+
+## Integración en el storefront
+
+### Requisitos previos del checkout
+
+Para que la renovación funcione, el cliente debe:
+
+1. Completar un checkout con Stripe donde el pago tenga `setup_future_usage: "off_session"`. Esto guarda el método de pago para cobros futuros sin intervención del usuario.
+2. La orden resultante debe pasarse como `metadata.order_id` al crear la suscripción.
+
+### Ejemplo de creación de suscripción post-checkout
 
 ```javascript
-import Medusa from "@medusajs/medusa-js"
-const medusa = new Medusa({ baseUrl: BACKEND_URL, maxRetries: 3 })
-
-async function createSubscription(cartId, items, token) {
-  const { auth_token } = await medusa.auth.authenticate() // Or get token from state
-
-  const response = await fetch(`${BACKEND_URL}/store/customers/me/subscriptions`, {
-    method: "POST",
+// Después de completar el checkout y obtener el order_id
+async function createSubscription({ orderId, items, token, publishableKey }) {
+  const response = await fetch('/store/customers/me/subscriptions', {
+    method: 'POST',
     headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${token || auth_token}`,
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+      'x-publishable-api-key': publishableKey,
     },
     body: JSON.stringify({
-      interval: "weekly", // Required by schema, overridden by logic
-      period: 6, // 6 cycles of 4 weeks
+      interval: 'weekly',
+      period: 6,
       items: items.map(item => ({
         variant_id: item.variant_id,
         title: item.title,
         quantity: item.quantity,
         unit_price: item.unit_price,
-        metadata: item.metadata
+        metadata: item.metadata ?? null,
       })),
       metadata: {
-        cart_id: cartId, // REQUIRED for renewal orders
-        payment_provider_id: "pp_stripe_stripe"
-      }
-    })
+        order_id: orderId,  // REQUERIDO para renovaciones
+      },
+    }),
   })
-
-  return await response.json()
+  return response.json()
 }
 ```
 
-## 2. Updating Subscription Items
-
-Users can change the items in their subscription (e.g., upgrade quantity, swap products) using the `PUT` endpoint.
-
-### How it works
-
-The `PUT` request replaces the **entire** list of items. You cannot "patch" (add one item) without sending the existing ones.
-
-### Endpoint
-
-`PUT /store/customers/me/subscriptions/:id`
-
-### Example Code
+### Actualizar items (reemplaza el array completo)
 
 ```javascript
-async function updateSubscriptionItems(subscriptionId, newItemsArray, token) {
-  const response = await fetch(`${BACKEND_URL}/store/customers/me/subscriptions/${subscriptionId}`, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      items: newItemsArray // This array REPLACES the old one entirely
-    })
-  })
-
-  return await response.json()
+async function updateSubscriptionItems(subscriptionId, newItems, token, publishableKey) {
+  const response = await fetch(
+    `/store/customers/me/subscriptions/${subscriptionId}`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+        'x-publishable-api-key': publishableKey,
+      },
+      body: JSON.stringify({ items: newItems }),
+    }
+  )
+  return response.json()
 }
 ```
 
-## 3. Important Notes for Frontend Devs
+---
 
-1. **Address Updates**: Changing a usage-address in the customer profile **does NOT** automatically update the subscription. The subscription is locked to the address in the linked `cart_id`.
-2. **Pricing**: The `unit_price` sent in the `items` array is what will be charged. If you want to support price updates, you must fetch the fresh price from the backend before calling update.
-3. **Validation**: Ensure `metadata` on items is serializable JSON.
+## Errores comunes
+
+| Error | Causa | Solución |
+|-------|-------|----------|
+| `[workflow:2] Subscription has no original order reference in metadata.order_id` | La suscripción se creó sin `metadata.order_id` | Pasar `order_id` al crear la suscripción |
+| `[workflow:3] Orden original no encontrada en BD` | El `order_id` en metadata no existe | Verificar que la orden existe en la BD |
+| `[workflow:5] Customer no tiene account_holder` | El cliente no completó un checkout con Stripe off-session | El cliente debe comprar primero con `setup_future_usage: "off_session"` |
+| `No saved payment method found for provider pp_stripe_stripe` | El cliente no tiene tarjeta guardada en Stripe | Verificar que el customer tiene un `account_holder` con payment methods en Stripe |
+| `Subscription does not belong to this customer` | Intento de acceso a suscripción ajena | Error de autorización — 403 |
+| `⚠️ Error al crear reservas` (log warning) | Fallo en reservas de inventario | La orden se crea igual. El admin puede hacer allocate manual desde el dashboard |
+
+---
+
+## Notas para el equipo de frontend
+
+1. **`order_id` en metadata es obligatorio** para que funcionen las renovaciones. El campo `cart_id` que existía antes ya no se usa.
+2. El `unit_price` de los `items` es el precio que se cobrará en cada renovación. Si los precios cambian, actualizar la suscripción con `PUT`.
+3. Las direcciones de envío de las renovaciones vienen de la orden original. Si el cliente cambia su dirección en el perfil, no afecta las renovaciones activas.
+4. El `period` es el número de renovaciones, no semanas. `period: 6` = 6 lunes = aproximadamente 6 meses.
+5. La cancelación con `DELETE` es inmediata e irreversible desde el API.

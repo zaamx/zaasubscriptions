@@ -8,8 +8,7 @@ import {
   } from "../../../../../modules/zaa-subscriptions";
   import { CreateSubscriptionData } from "../../../../../modules/zaa-subscriptions/types";
   import createSubscriptionWorkflow from "../../../../../workflows/create-subscription"
-import { json } from "stream/consumers";
-  
+
   export const POST = async (
     req: AuthenticatedMedusaRequest,
     res: MedusaResponse

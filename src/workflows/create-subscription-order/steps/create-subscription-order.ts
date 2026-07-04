@@ -1,6 +1,5 @@
 import { createStep, StepResponse } from "@medusajs/framework/workflows-sdk"
 import {
-  CartWorkflowDTO,
   IOrderModuleService,
   LinkDefinition,
   PaymentCollectionDTO,
@@ -20,7 +19,7 @@ export type SubscriptionOrderItem = SubscriptionItemInput & {
 
 type StepInput = {
   subscription: SubscriptionData
-  cart: CartWorkflowDTO
+  originalOrder: OrderDTO
   payment_collection: PaymentCollectionDTO
   items: SubscriptionOrderItem[]
 }
@@ -28,43 +27,33 @@ type StepInput = {
 const parseMetadata = (
   metadata: Record<string, unknown> | string | null | undefined
 ): Record<string, unknown> | undefined => {
-  if (!metadata) {
-    return undefined
-  }
-
+  if (!metadata) return undefined
   if (typeof metadata === "string") {
     try {
       return JSON.parse(metadata)
-    } catch (error) {
+    } catch {
       return { raw: metadata }
     }
   }
-
   return metadata
 }
 
 function getOrderData({
   subscription,
-  cart,
+  originalOrder,
   items,
-}: Pick<StepInput, "subscription" | "cart" | "items">) {
+}: Pick<StepInput, "subscription" | "originalOrder" | "items">) {
   return {
-    region_id: cart.region_id,
-    customer_id: cart.customer_id,
-    sales_channel_id: cart.sales_channel_id,
-    email: cart.email,
-    currency_code: cart.currency_code,
-    shipping_address: cart.shipping_address
-      ? {
-          ...cart.shipping_address,
-          id: null,
-        }
+    region_id: originalOrder.region_id,
+    customer_id: originalOrder.customer_id,
+    sales_channel_id: originalOrder.sales_channel_id,
+    email: originalOrder.email,
+    currency_code: originalOrder.currency_code,
+    shipping_address: originalOrder.shipping_address
+      ? { ...originalOrder.shipping_address, id: null }
       : undefined,
-    billing_address: cart.billing_address
-      ? {
-          ...cart.billing_address,
-          id: null,
-        }
+    billing_address: originalOrder.billing_address
+      ? { ...originalOrder.billing_address, id: null }
       : undefined,
     items: items.map((item) => ({
       title: item.title,
@@ -73,7 +62,7 @@ function getOrderData({
       unit_price: item.unit_price,
       metadata: parseMetadata(item.metadata) ?? {},
     })),
-    shipping_methods: (cart.shipping_methods || []).map((method) => ({
+    shipping_methods: (originalOrder.shipping_methods || []).map((method) => ({
       name: method.name,
       amount: method.amount,
       is_tax_inclusive: method.is_tax_inclusive,
@@ -95,7 +84,7 @@ function getOrderData({
       })),
     })),
     metadata: {
-      ...(cart.metadata ?? {}),
+      ...(originalOrder.metadata ?? {}),
       subscription_id: subscription.id,
     },
   }
@@ -107,55 +96,50 @@ const createSubscriptionOrderStep = createStep<
   { order: OrderDTO }
 >(
   "create-subscription-order",
-  async ({ subscription, cart, payment_collection, items }: StepInput, { container, context }) => {
+  async (
+    { subscription, originalOrder, payment_collection, items }: StepInput,
+    { container, context }
+  ) => {
+    const logger = container.resolve("logger")
+
+    logger.info(`[create-subscription-order] Subscription: ${subscription.id}`)
+    logger.info(`[create-subscription-order] Orden original: ${originalOrder.id}`)
+    logger.info(`[create-subscription-order] Payment collection: ${payment_collection.id}`)
+    logger.info(`[create-subscription-order] Items: ${items.length} (${items.map(i => `${i.title} x${i.quantity}`).join(", ")})`)
+    logger.info(`[create-subscription-order] Region: ${originalOrder.region_id} | Currency: ${originalOrder.currency_code} | Customer: ${originalOrder.customer_id}`)
+
     const linkDefs: LinkDefinition[] = []
 
+    logger.info(`[create-subscription-order] Creando orden con createOrderWorkflow...`)
+
     const { result: order } = await createOrderWorkflow(container).run({
-      input: getOrderData({ subscription, cart, items }),
+      input: getOrderData({ subscription, originalOrder, items }),
       context,
     })
 
+    logger.info(`[create-subscription-order] ✅ Orden creada: ${order.id}`)
+
     linkDefs.push(
       {
-        [Modules.ORDER]: {
-          order_id: order.id,
-        },
-        [Modules.PAYMENT]: {
-          payment_collection_id: payment_collection.id,
-        },
+        [Modules.ORDER]: { order_id: order.id },
+        [Modules.PAYMENT]: { payment_collection_id: payment_collection.id },
       },
       {
-        [SUBSCRIPTION_MODULE]: {
-          subscription_id: subscription.id,
-        },
-        [Modules.ORDER]: {
-          order_id: order.id,
-        },
+        [SUBSCRIPTION_MODULE]: { subscription_id: subscription.id },
+        [Modules.ORDER]: { order_id: order.id },
       }
     )
 
-    return new StepResponse(
-      {
-        order,
-        linkDefs,
-      },
-      {
-        order,
-      }
-    )
+    logger.info(`[create-subscription-order] Links preparados: order↔payment_collection, subscription↔order`)
+
+    return new StepResponse({ order, linkDefs }, { order })
   },
   async (payload, { container }) => {
-    const order = payload?.order
-
-    if (!order) {
-      return
-    }
-
-    const orderModuleService: IOrderModuleService = container.resolve(
-      Modules.ORDER
-    )
-
-    await orderModuleService.cancel(order.id)
+    if (!payload?.order) return
+    const logger = container.resolve("logger")
+    logger.warn(`[create-subscription-order] ↩ Compensación: cancelando orden ${payload.order.id}`)
+    const orderModuleService: IOrderModuleService = container.resolve(Modules.ORDER)
+    await orderModuleService.cancel(payload.order.id)
   }
 )
 

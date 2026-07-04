@@ -12,72 +12,91 @@ import {
   createRemoteLinkStep,
 } from "@medusajs/medusa/core-flows"
 import { MedusaError } from "@medusajs/framework/utils"
-import { SubscriptionData } from "../../modules/zaa-subscriptions/types"
 import createSubscriptionOrderStep from "./steps/create-subscription-order"
 import updateSubscriptionStep from "./steps/update-subscription"
 import { getPaymentMethodStep } from "./steps/get-payment-method"
+import { getCustomerAccountHolderStep } from "./steps/get-customer-account-holder"
+import { reserveSubscriptionInventoryStep } from "./steps/reserve-subscription-inventory"
 
 const DEFAULT_PROVIDER_ID = "pp_stripe_stripe"
 
 type WorkflowInput = {
-  subscription: SubscriptionData
+  subscription_id: string
 }
 
 const createSubscriptionOrderWorkflow = createWorkflow(
   "create-subscription-order",
-  (input: WorkflowInput) => {
+  function (input: WorkflowInput) {
+    // 1. Fetch subscription with items
     const { data: subscriptions } = useQueryGraphStep({
       entity: "subscription",
-      fields: [
-        "*",
-        "items.*",
-        "cart.*",
-        "cart.customer.*",
-        "cart.customer.account_holder.*",
-        "cart.shipping_methods.*",
-        "cart.shipping_methods.tax_lines.*",
-        "cart.shipping_methods.adjustments.*",
-        "cart.payment_collection.*",
-        "cart.payment_collection.payment_sessions.*",
-      ],
-      filters: {
-        id: input.subscription.id,
-      },
-      options: {
-        throwIfKeyNotFound: true,
-      },
+      fields: ["*", "items.*"],
+      filters: { id: input.subscription_id },
+      options: { throwIfKeyNotFound: true },
     })
 
     const subscriptionRecord = transform({ subscriptions }, (data) => {
       if (!data.subscriptions?.length) {
         throw new MedusaError(
           MedusaError.Types.NOT_FOUND,
-          `Subscription ${input.subscription.id} was not found`
+          "[workflow:1] Subscription no encontrada en BD"
         )
       }
-
       return data.subscriptions[0]
     })
 
-    const cart = transform({ subscription: subscriptionRecord }, (data) => {
-      if (!data.subscription.cart) {
+    // 2. Extract original order ID from subscription metadata
+    const originalOrderId = transform({ subscription: subscriptionRecord }, (data) => {
+      const orderId = (data.subscription.metadata as Record<string, unknown>)?.order_id as string
+      if (!orderId) {
         throw new MedusaError(
           MedusaError.Types.INVALID_DATA,
-          "Subscription is not linked to a source cart"
+          "[workflow:2] Subscription no tiene order_id en metadata — no puede renovarse sin orden original"
         )
       }
-
-      return data.subscription.cart
+      return orderId
     })
 
+    // 3. Fetch original order — sin customer.account_holder (es link cross-módulo, no ORM relation)
+    const { data: orders } = useQueryGraphStep({
+      entity: "order",
+      fields: [
+        "*",
+        "shipping_address.*",
+        "billing_address.*",
+        "shipping_methods.*",
+        "shipping_methods.tax_lines.*",
+        "shipping_methods.adjustments.*",
+      ],
+      filters: { id: originalOrderId },
+    }).config({ name: "fetch-original-order" })
+
+    const originalOrder = transform({ orders }, (data) => {
+      if (!data.orders?.length) {
+        throw new MedusaError(
+          MedusaError.Types.NOT_FOUND,
+          "[workflow:3] Orden original no encontrada en BD"
+        )
+      }
+      return data.orders[0]
+    })
+
+    // 4. Fetch customer with account_holder via step (cross-module link)
+    const customerId = transform(
+      { originalOrder },
+      (data) => data.originalOrder.customer_id as string
+    )
+
+    const customerWithAccountHolder = getCustomerAccountHolderStep({ customer_id: customerId })
+
+    // 5. Build order items from subscription items
     const orderItems = transform({ subscription: subscriptionRecord }, (data) => {
       if (!data.subscription.items?.length) {
         throw new MedusaError(
           MedusaError.Types.INVALID_DATA,
-          "Subscription does not have any items configured"
+          "[workflow:6] Subscription no tiene items configurados"
         )
       }
-
       return data.subscription.items.map((item) => ({
         title: item.title,
         variant_id: item.variant_id,
@@ -87,89 +106,55 @@ const createSubscriptionOrderWorkflow = createWorkflow(
       }))
     })
 
+    // 6. Build payment collection — items total + shipping from original order
     const paymentCollectionData = transform(
-      {
-        subscription: subscriptionRecord,
-        cart,
-      },
+      { subscription: subscriptionRecord, originalOrder },
       (data) => {
-        const shippingTotal = (data.cart.shipping_methods || []).reduce(
+        const shippingTotal = (data.originalOrder.shipping_methods || []).reduce(
           (total, method) => total + (method.amount ?? 0),
           0
         )
-
         const itemsTotal = (data.subscription.items || []).reduce(
           (total, item) => total + item.unit_price * item.quantity,
           0
         )
-
-        if (!data.cart.currency_code) {
+        if (!data.originalOrder.currency_code) {
           throw new MedusaError(
             MedusaError.Types.INVALID_DATA,
-            "Source cart is missing currency configuration"
+            "[workflow:7] Orden original no tiene currency_code"
           )
         }
-
         return {
-          currency_code: data.cart.currency_code,
+          currency_code: data.originalOrder.currency_code,
           amount: itemsTotal + shippingTotal,
-          metadata: {
-            ...(data.cart.payment_collection?.metadata ?? {}),
-            subscription_id: data.subscription.id,
-          },
+          metadata: { subscription_id: data.subscription.id },
         }
       }
     )
 
-    const payment_collection = createPaymentCollectionsStep([
-      paymentCollectionData,
-    ])[0]
+    const payment_collection = createPaymentCollectionsStep([paymentCollectionData])[0]
 
-    const providerId = transform({ subscription: subscriptionRecord }, (data) => {
-      return (
+    // 7. Resolve payment provider
+    const providerId = transform(
+      { subscription: subscriptionRecord },
+      (data) =>
         (data.subscription.metadata?.payment_provider_id as string | undefined) ||
-        data.subscription.cart?.payment_collection?.payment_sessions?.[0]
-          ?.provider_id ||
         DEFAULT_PROVIDER_ID
-      )
-    })
+    )
 
-    const customerForPayment = transform({ subscription: subscriptionRecord }, (data) => {
-      const customer = data.subscription.cart?.customer
-
-      if (!customer) {
-        throw new MedusaError(
-          MedusaError.Types.INVALID_DATA,
-          "Subscription cart is not linked to a customer"
-        )
-      }
-
-      if (!customer.account_holder) {
-        throw new MedusaError(
-          MedusaError.Types.INVALID_DATA,
-          "Customer does not have a saved payment account holder"
-        )
-      }
-
-      return customer
-    })
-
+    // 8. Get saved payment method from Stripe via account_holder
     const defaultPaymentMethod = getPaymentMethodStep({
-      customer: customerForPayment,
+      customer: customerWithAccountHolder,
       provider_id: providerId,
     })
 
+    // 9. Create off-session payment session
     const paymentSessionData = transform(
-      {
-        payment_collection,
-        subscription: subscriptionRecord,
-        defaultPaymentMethod,
-        provider_id: providerId,
-      },
+      { payment_collection, originalOrder, defaultPaymentMethod, provider_id: providerId },
       (data) => ({
         payment_collection_id: data.payment_collection.id,
         provider_id: data.provider_id,
-        customer_id: data.subscription.cart.customer.id,
+        customer_id: data.originalOrder.customer_id,
         data: {
           payment_method: data.defaultPaymentMethod.id,
           off_session: true,
@@ -188,9 +173,10 @@ const createSubscriptionOrderWorkflow = createWorkflow(
       context: paymentSession.context,
     })
 
+    // 10. Create the renewal order using original order as template
     const { order, linkDefs } = createSubscriptionOrderStep({
       subscription: subscriptionRecord,
-      cart,
+      originalOrder,
       payment_collection,
       items: orderItems,
     })
@@ -202,13 +188,22 @@ const createSubscriptionOrderWorkflow = createWorkflow(
       amount: payment.amount,
     })
 
-    updateSubscriptionStep({
-      subscription_id: input.subscription.id,
+    // 11. Reserve inventory for the new order
+    const shippingOptionId = transform({ originalOrder }, (data) => {
+      return (data.originalOrder.shipping_methods || [])[0]?.shipping_option_id as string | undefined
     })
 
-    return new WorkflowResponse({
+    reserveSubscriptionInventoryStep({
       order,
+      shippingOptionId,
     })
+
+    // 12. Advance subscription dates to next cycle
+    updateSubscriptionStep({
+      subscription_id: input.subscription_id,
+    })
+
+    return new WorkflowResponse({ order })
   }
 )
 

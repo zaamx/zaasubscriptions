@@ -14,36 +14,33 @@ const updateSubscriptionStep = createStep<
 >(
   "update-subscription",
   async ({ subscription_id }: StepInput, { container }) => {
+    const logger = container.resolve("logger")
     const subscriptionModuleService: SubscriptionModuleService =
       container.resolve(SUBSCRIPTION_MODULE)
 
-    const previous = await subscriptionModuleService.retrieveSubscription(
-      subscription_id
-    )
+    logger.info(`[update-subscription] Registrando nueva orden para subscription ${subscription_id}`)
 
-    const subscription = await subscriptionModuleService.recordNewSubscriptionOrder(
-      subscription_id
-    )
+    const previous = await subscriptionModuleService.retrieveSubscription(subscription_id)
+    logger.info(`[update-subscription] next_order_date anterior: ${previous.next_order_date}`)
+
+    const subscription = await subscriptionModuleService.recordNewSubscriptionOrder(subscription_id)
+
+    logger.info(`[update-subscription] ✅ Actualizado — last_order_date: ${subscription.last_order_date} | next_order_date: ${subscription.next_order_date}`)
 
     return new StepResponse(
-      {
-        subscription,
-      },
-      {
-        prev_data: previous,
-      }
+      { subscription },
+      { prev_data: previous }
     )
   },
   async (payload, { container }) => {
     const prev_data = payload?.prev_data
+    if (!prev_data) return
 
-    if (!prev_data) {
-      return
-    }
-
+    const logger = container.resolve("logger")
     const subscriptionModuleService: SubscriptionModuleService =
       container.resolve(SUBSCRIPTION_MODULE)
 
+    logger.warn(`[update-subscription] ↩ Compensación: restaurando fechas de subscription ${prev_data.id}`)
     await subscriptionModuleService.updateSubscriptions({
       id: prev_data.id,
       last_order_date: prev_data.last_order_date,
