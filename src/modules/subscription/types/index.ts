@@ -1,3 +1,11 @@
+import type { InferTypeOf } from "@medusajs/framework/types"
+import type ProductSubscriptionConfig from "../models/product-subscription-config"
+import type Subscription from "../models/subscription"
+import type SubscriptionCycle from "../models/subscription-cycle"
+import type SubscriptionItem from "../models/subscription-item"
+import type SubscriptionPaymentRetry from "../models/subscription-payment-retry"
+import type SubscriptionPlan from "../models/subscription-plan"
+
 export const PLUGIN_NAME = "@zaamx/medusa-subscriptions"
 
 export enum SubscriptionStatus {
@@ -57,6 +65,29 @@ export enum ActorType {
   AGENT = "agent",
   ADMIN = "admin",
 }
+
+export enum PlanScope {
+  GLOBAL = "global",
+  PRODUCT = "product",
+}
+
+export enum RetryStatus {
+  PENDING = "pending",
+  SUCCEEDED = "succeeded",
+  FAILED = "failed",
+  CANCELED = "canceled",
+}
+
+export type ProductSubscriptionConfigDTO = InferTypeOf<
+  typeof ProductSubscriptionConfig
+>
+export type SubscriptionPlanDTO = InferTypeOf<typeof SubscriptionPlan>
+export type SubscriptionDTO = InferTypeOf<typeof Subscription>
+export type SubscriptionItemDTO = InferTypeOf<typeof SubscriptionItem>
+export type SubscriptionCycleDTO = InferTypeOf<typeof SubscriptionCycle>
+export type SubscriptionPaymentRetryDTO = InferTypeOf<
+  typeof SubscriptionPaymentRetry
+>
 
 export type BillingModeValue = BillingMode | `${BillingMode}`
 

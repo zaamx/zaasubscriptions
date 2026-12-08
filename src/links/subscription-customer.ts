@@ -1,14 +1,25 @@
 import { defineLink } from "@medusajs/framework/utils"
-import SubscriptionModule from "../modules/zaa-subscriptions"
 import CustomerModule from "@medusajs/medusa/customer"
+import SubscriptionModule from "../modules/subscription"
 
 /**
- * A user has multiple subscriptions  Only one active for default via the frontend
+ * Many-to-one link associating multiple Subscriptions with a Customer.
+ *
+ * Link direction for createRemoteLinkStep / dismissRemoteLinkStep / link.create:
+ *   {
+ *     [SUBSCRIPTION_MODULE]: { subscription_id },
+ *     [Modules.CUSTOMER]: { customer_id },
+ *   }
  */
 export default defineLink(
   {
     linkable: SubscriptionModule.linkable.subscription,
-    isList: true
+    isList: true,
   },
-  CustomerModule.linkable.customer
+  CustomerModule.linkable.customer,
+  {
+    database: {
+      table: "subscription_customer",
+    },
+  }
 )
