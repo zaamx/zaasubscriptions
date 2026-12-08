@@ -178,9 +178,14 @@ function resolveFixedYearDate(
     anchorMonth,
     anchorDay
   )
-  const daysUntil = candidateThisYear
-    .startOf("day")
-    .diff(dt.startOf("day"), "days").days
+  const daysUntil =
+    (Date.UTC(
+      candidateThisYear.year,
+      candidateThisYear.month - 1,
+      candidateThisYear.day
+    ) -
+      Date.UTC(dt.year, dt.month - 1, dt.day)) /
+    86_400_000
 
   if (daysUntil > cutoff) {
     return candidateThisYear

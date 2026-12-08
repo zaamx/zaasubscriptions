@@ -227,6 +227,58 @@ describe("Pure Calendar, Billing Anchor & Grouping Key Engine", () => {
       })
       expect(in2028.toISOString()).toBe("2028-02-29T09:00:00.000Z")
     })
+
+    it("computes integer calendar-day cutoff accurately across fall-back and spring-forward DST transitions", () => {
+      // 2026-11-01 in America/New_York is fall-back (EDT -04:00 -> EST -05:00, 25-hour day)
+      const fallBackAnnualPlan: PlanScheduleSpec = {
+        interval_unit: IntervalUnit.YEAR,
+        interval_count: 1,
+        billing_anchor_mode: BillingAnchorMode.FIXED_YEAR_DATE,
+        anchor_month: 11,
+        anchor_day: 3,
+        anchor_cutoff_days: 3,
+        timezone: "America/New_York",
+      }
+
+      // 2026-10-31 10:00 EDT = 3 calendar days before Nov 3 -> within 3-day cutoff -> jumps to 2027-11-03 10:00 EDT (2027 fall-back is Nov 7)
+      const withinFallBackCutoff = calculateNextBillingDate({
+        baseDate: new Date("2026-10-31T14:00:00.000Z"),
+        plan: fallBackAnnualPlan,
+      })
+      expect(withinFallBackCutoff.toISOString()).toBe("2027-11-03T14:00:00.000Z")
+
+      // 2026-10-30 10:00 EDT = 4 calendar days before Nov 3 -> outside 3-day cutoff -> 2026-11-03 10:00 EST
+      const outsideFallBackCutoff = calculateNextBillingDate({
+        baseDate: new Date("2026-10-30T14:00:00.000Z"),
+        plan: fallBackAnnualPlan,
+      })
+      expect(outsideFallBackCutoff.toISOString()).toBe("2026-11-03T15:00:00.000Z")
+
+      // 2026-03-08 in America/New_York is spring-forward (EST -05:00 -> EDT -04:00, 23-hour day)
+      const springForwardAnnualPlan: PlanScheduleSpec = {
+        interval_unit: IntervalUnit.YEAR,
+        interval_count: 1,
+        billing_anchor_mode: BillingAnchorMode.FIXED_YEAR_DATE,
+        anchor_month: 3,
+        anchor_day: 9,
+        anchor_cutoff_days: 3,
+        timezone: "America/New_York",
+      }
+
+      // 2026-03-06 10:00 EST = 3 calendar days before Mar 9 -> within 3-day cutoff -> jumps to 2027-03-09 10:00 EST (2027 spring-forward is Mar 14)
+      const withinSpringCutoff = calculateNextBillingDate({
+        baseDate: new Date("2026-03-06T15:00:00.000Z"),
+        plan: springForwardAnnualPlan,
+      })
+      expect(withinSpringCutoff.toISOString()).toBe("2027-03-09T15:00:00.000Z")
+
+      // 2026-03-05 10:00 EST = 4 calendar days before Mar 9 -> outside 3-day cutoff -> 2026-03-09 10:00 EDT
+      const outsideSpringCutoff = calculateNextBillingDate({
+        baseDate: new Date("2026-03-05T15:00:00.000Z"),
+        plan: springForwardAnnualPlan,
+      })
+      expect(outsideSpringCutoff.toISOString()).toBe("2026-03-09T14:00:00.000Z")
+    })
   })
 
   describe("calculateNextBillingDate — custom_hook mode", () => {
