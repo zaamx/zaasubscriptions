@@ -170,3 +170,24 @@ export type ResolveNextBillingDateHookInput = {
   plan: SubscriptionPlanDTO
   base_date: Date
 }
+
+export type ValidatedSubscriptionItemHookPayload = {
+  product_id: string
+  variant_id: string
+  quantity: number
+  plan_id: string
+  item_type: string
+  item_config?: Record<string, unknown> | null
+  override_unit_price?: number | null
+  metadata?: Record<string, unknown> | null
+}
+
+export type ValidateSubscriptionItemsHookInput = {
+  items: ValidatedSubscriptionItemHookPayload[]
+  plan: SubscriptionPlanDTO | null
+  plans: SubscriptionPlanDTO[]
+  plans_by_id: Record<string, SubscriptionPlanDTO>
+  customer_id: string
+  region_id: string
+  metadata?: Record<string, unknown> | null
+}
