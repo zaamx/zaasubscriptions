@@ -119,3 +119,54 @@ export type AutoBillingCheckResult = {
   allowed: boolean
   reason?: string
 }
+
+export const SubscriptionWorkflowEvents = {
+  CREATED: "subscription.created",
+  DRAFT_CREATED: "subscription.draft_created",
+  CYCLE_PAID: "subscription.cycle_paid",
+  STATUS_CHANGED: "subscription.status_changed",
+  PAYMENT_FAILED_PERMANENTLY: "subscription.payment_failed_permanently",
+} as const
+
+export type SubscriptionPricingContext = {
+  region_id: string
+  currency_code: string
+  customer_id?: string
+  customer?: {
+    id?: string
+    groups: Array<{ id: string }>
+  }
+}
+
+export type ExpandedDraftOrderItem = {
+  variant_id: string
+  quantity: number
+  unit_price?: number
+  is_tax_inclusive?: boolean
+  allow_backorder?: boolean
+  subscription_item_id?: string
+  title?: string
+  subtitle?: string
+  thumbnail?: string
+  metadata?: Record<string, unknown>
+}
+
+export type ExpandSubscriptionDraftItemsHookInput = {
+  items: SubscriptionItemDTO[]
+  subscription: SubscriptionDTO
+  plan: SubscriptionPlanDTO
+  currency_code: string
+  pricing_context: SubscriptionPricingContext
+}
+
+export type AfterSubscriptionDraftCreatedHookInput = {
+  subscription: SubscriptionDTO
+  cycle: SubscriptionCycleDTO
+  draft_order: Record<string, any>
+}
+
+export type ResolveNextBillingDateHookInput = {
+  subscription: SubscriptionDTO
+  plan: SubscriptionPlanDTO
+  base_date: Date
+}
