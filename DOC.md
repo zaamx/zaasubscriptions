@@ -1,214 +1,229 @@
-# @zaamx/medusa-subscriptions — Documentación técnica
+# @zaamx/medusa-subscriptions — Documentación Técnica (v2.0.0)
 
-Plugin de suscripciones recurrentes para Medusa v2. Gestiona el ciclo de vida completo: creación, renovación automática (cobro off-session con Stripe), reservas de inventario y expiración.
-
----
-
-## Reglas de negocio
-
-1. Cada suscripción renueva cada **4 semanas exactas**.
-2. La fecha de renovación siempre se alinea al **primer lunes** después de completar el ciclo de 4 semanas.
-3. El campo `interval` (weekly/monthly/yearly) está en el schema por compatibilidad pero **no afecta el cálculo**. La cadencia es fija: 4 semanas + lunes.
-4. El `period` define cuántos ciclos dura la suscripción antes de expirar. Ejemplo: `period: 6` = 6 renovaciones (≈ 24 semanas).
-5. El contenido de las órdenes de renovación se toma del modelo `SubscriptionItem`, **no** de la orden original. Esto permite modificar los items sin afectar el historial.
-6. El contexto de la renovación (región, dirección, shipping, moneda) se toma de la **orden original** referenciada en `metadata.order_id`.
-7. El cobro usa el método de pago guardado del cliente en Stripe (`account_holder`), sin intervención del usuario.
+Arquitectura técnica del plugin agnóstico de suscripciones para **MedusaJS v2.14.x**.
 
 ---
 
-## Modelo de datos
+## 1. Principios de Diseño
 
-### `Subscription`
-
-```ts
-const Subscription = model.define("subscription", {
-  id: model.id().primaryKey(),
-  status: model.enum(SubscriptionStatus).default(SubscriptionStatus.ACTIVE),
-  interval: model.enum(SubscriptionInterval),  // weekly | monthly | yearly (solo schema)
-  period: model.number(),                        // número de ciclos antes de expirar
-  subscription_date: model.dateTime(),           // fecha de creación
-  last_order_date: model.dateTime(),             // fecha del último cobro
-  next_order_date: model.dateTime().index().nullable(), // próxima renovación
-  expiration_date: model.dateTime().index(),     // fin de la suscripción
-  metadata: model.json().nullable(),             // { order_id, payment_provider_id, ... }
-  items: model.hasMany(() => SubscriptionItem)
-})
-```
-
-### `SubscriptionItem`
-
-```ts
-const SubscriptionItem = model.define("subscription_item", {
-  id: model.id().primaryKey(),
-  variant_id: model.text(),
-  title: model.text(),
-  quantity: model.number(),
-  unit_price: model.number(),
-  metadata: model.json().nullable(),
-  subscription: model.belongsTo(() => Subscription, { mappedBy: "items" })
-})
-```
-
-### Links de módulo
-
-| Link | Tipo | Uso |
-|------|------|-----|
-| `subscription → customer` | N:1 (isList) | Un customer puede tener varias suscripciones |
-| `subscription → order` | 1:N | Cada renovación crea una orden vinculada |
-
-> **Nota:** El link `subscription → cart` existe en el schema pero ya no se usa en el flujo de renovación. Se conserva por retrocompatibilidad.
-
-### Status posibles
-
-| Valor | Significado |
-|-------|-------------|
-| `active` | Suscripción vigente, renovación pendiente |
-| `canceled` | Cancelada por el cliente o por error |
-| `expired` | Ciclo de renovaciones completado |
-| `failed` | Reservado (no se asigna automáticamente aún) |
+1. **Core 100% agnóstico:** El módulo `subscription` (`SUBSCRIPTION_MODULE = "subscription"`) no contiene lógica específica de clientes, MLM, bundles ni POS. Si se instala de forma aislada en una tienda Medusa vacía, funciona de extremo a extremo.
+2. **Configuración por producto:** Todo `Product` estándar puede habilitarse o deshabilitarse mediante `ProductSubscriptionConfig` (1:1 vía Remote Link) y asociarse a múltiples `SubscriptionPlan` reutilizables (`global`) o exclusivos (`product`).
+3. **1 suscripción por ciclo (`grouping_key`):** Al suscribir múltiples ítems en una sola llamada, el workflow agrupa los ítems por `plan_id + cadencia + ancla + start_mode + fecha` y crea una `Subscription` independiente por grupo.
+4. **Draft-First limpio:** Cada ciclo genera un **Draft Order nuevo desde cero** (`status: "draft"`, `is_draft_order: true`) mediante `createOrderWorkflow`, sin clonar órdenes previas ni heredar cupones, ajustes manuales ni líneas de crédito.
+5. **Precios resueltos en servidor:** El storefront/cliente nunca define `unit_price` ni `override_unit_price`. Cada borrador resuelve el precio vigente para la región y los grupos del cliente (`QueryContext`) y aplica el `pricing_mode` del plan.
+6. **Idempotencia y concurrencia segura:** `SubscriptionCycle` tiene un índice único parcial `UQ_subscription_cycle_key` sobre `(subscription_id, cycle_key) WHERE deleted_at IS NULL`, y los cobros off-session envían `idempotency_key` por ciclo e intento (`${cycle_id}-attempt-${attempt_number}`).
 
 ---
 
-## Lógica de fechas (`service.ts`)
+## 2. Modelo de Datos (`src/modules/subscription/models/`)
 
-```
-RENEWAL_INTERVAL_WEEKS = 4
+### `ProductSubscriptionConfig` (`product_subscription_config`)
 
-getNextOrderDate(last_order_date, expiration_date):
-  base = last_order_date + 4 semanas
-  nextMonday = alinear al siguiente lunes
-  si nextMonday > expiration_date → null (ya no renueva)
-  sino → nextMonday
+| Campo | Tipo | Descripción |
+|---|---|---|
+| `id` | `text` (PK) | Identificador único |
+| `product_id` | `text` (unique) | ID del `Product` de Medusa |
+| `is_subscribable` | `boolean` (default `false`) | Habilita compras recurrentes |
+| `subscription_only` | `boolean` (default `false`) | Indica si solo admite compra por suscripción |
+| `default_plan_id` | `text` (nullable) | Plan preseleccionado (debe pertenecer a `plans`) |
+| `metadata` | `jsonb` (nullable) | Metadata extensible |
+| `plans` | `manyToMany` → `SubscriptionPlan` | Pivote `product_subscription_plan` |
 
-getExpirationDate(subscription_date, period):
-  base = subscription_date + (period × 4 semanas)
-  → alinear al siguiente lunes
-```
+### `SubscriptionPlan` (`subscription_plan`)
+
+| Campo | Tipo | Descripción |
+|---|---|---|
+| `id` | `text` (PK) | Identificador único |
+| `name` | `text` | Nombre visible del plan |
+| `code` | `text` (unique) | Slug único del plan |
+| `active` | `boolean` (default `true`) | Solo planes activos aceptan nuevas suscripciones |
+| `scope` | `enum` | `global` \| `product` |
+| `interval_unit` | `enum` | `day` \| `week` \| `month` \| `year` |
+| `interval_count` | `integer` (default `1`) | Cantidad de unidades por ciclo |
+| `duration_cycles` | `integer` (nullable) | Total de ciclos antes de expirar (`null` = indefinida) |
+| `billing_anchor_mode` | `enum` | `relative` \| `fixed_month_day` \| `fixed_weekday` \| `fixed_year_date` \| `custom_hook` |
+| `anchor_day` | `integer` (nullable) | `1..31` (`fixed_month_day` / `fixed_year_date`) o `1..7` (`fixed_weekday`, 1=Lunes..7=Domingo) |
+| `anchor_month` | `integer` (nullable) | `1..12` (requerido para `fixed_year_date`) |
+| `anchor_cutoff_days` | `integer` (default `0`) | Días de corte para saltar al periodo siguiente si la fecha base está cerca del ancla |
+| `timezone` | `text` (default `"UTC"`) | Zona horaria IANA usada para aritmética de calendario antes de convertir a UTC |
+| `pricing_mode` | `enum` | `catalog` \| `catalog_discount` \| `fixed_override` |
+| `discount_pct` | `real` (nullable) | Porcentaje de descuento `0..100` (requerido si `pricing_mode = "catalog_discount"`) |
+| `default_billing_mode` | `enum` | `draft_manual` \| `auto_charge` |
+| `grace_days` | `integer` (default `7`) | Días de vigencia de un Draft Order antes de omitir el ciclo |
+| `max_skipped_cycles` | `integer` (nullable) | Máximo de ciclos omitidos antes de pasar la suscripción a `on_hold` |
+| `metadata` | `jsonb` (nullable) | Espacio libre para reglas del proyecto host |
+
+### `Subscription` (`subscription`)
+
+| Campo / Grupo | Detalles |
+|---|---|
+| Identidad y plan | `id`, `plan_id` (FK nullable → `subscription_plan`), `grouping_key` |
+| Estado | `status`: `pending` \| `active` \| `pending_payment` \| `on_hold` \| `pending_cancel` \| `canceled` \| `expired` \| `failed` |
+| Contexto limpio | `customer_id`, `created_by_actor_type` (`customer`\|`agent`\|`admin`), `created_by_actor_id`, `region_id`, `sales_channel_id`, `stock_location_id`, `currency_code` |
+| Entrega | `shipping_option_id`, `shipping_address_id`, `shipping_address_snapshot`, `billing_address_id` |
+| Facturación | `billing_mode` (`draft_manual`\|`auto_charge`), `payment_provider_id`, `payment_method_id` |
+| Calendario (UTC) | `start_mode` (`immediate`\|`scheduled`), `start_at`, `trial_end_at`, `last_cycle_at`, `next_billing_at` (idx), `payment_retry_at` (idx), `end_at` (idx), `canceled_at` |
+| Contadores | `completed_cycles`, `suspension_count`, `skipped_cycles_count` |
+| Columnas v1 (legacy) | `interval`, `period`, `subscription_date`, `last_order_date`, `next_order_date`, `expiration_date` (retenidas como nullable para migración sin pérdida de datos) |
+
+### `SubscriptionItem` (`subscription_item`)
+
+| Campo | Tipo | Descripción |
+|---|---|---|
+| `id` | `text` (PK) | Identificador único |
+| `subscription_id` | `text` (FK) | Suscripción propietaria (`cascade` delete) |
+| `product_id` | `text` (nullable) | Resuelto en servidor desde el `variant_id` |
+| `variant_id` | `text` | Variante de Medusa |
+| `quantity` | `integer` | Cantidad recurrente |
+| `item_type` | `text` (default `"standard"`) | Tipo extensible (ej. `"standard"`, `"bundle"`) |
+| `item_config` | `jsonb` (nullable) | Configuración validada por hooks (ej. `{ bundle_children: [...] }`) |
+| `override_unit_price` | `bigNumber` (nullable) | Precio unitario fijo (solo Admin cuando `pricing_mode = "fixed_override"`) |
+| `title`, `unit_price` | `nullable` | Columnas legacy v1 retenidas para retrocompatibilidad |
+
+### `SubscriptionCycle` (`subscription_cycle`)
+
+- Índice único parcial **`UQ_subscription_cycle_key`** en `("subscription_id", "cycle_key") WHERE deleted_at IS NULL`.
+- Formato de `cycle_key`: `${subscription_id}:c${cycle_number}:${yyyy-mm-dd}` (o `force_cycle_key` explícito).
+- Estados (`CycleStatus`):
+  - `creating` → registro adquirido atómicamente antes de crear el borrador
+  - `draft_open` → Draft Order creado y pendiente de pago hasta `grace_expires_at`
+  - `payment_authorized` → Draft Order convertido con pago autorizado (ej. flujo POS `mark-as-paid` + `convert-to-order`), `next_billing_at` ya avanzado
+  - `paid` → Pago capturado (`converted_at`, `paid_at`)
+  - `failed` → Reintentos de cobro agotados
+  - `skipped` → Ciclo omitido al expirar `grace_days`
+  - `canceled` → Orden del ciclo cancelada
+
+### `SubscriptionPaymentRetry` (`subscription_payment_retry`)
+
+Registra intentos dunning para `auto_charge`: `attempt_number`, `status` (`pending` | `succeeded` | `failed` | `canceled`), `scheduled_for`, `attempted_at`, `error_code`, `error_message`, `subscription_id`, `cycle_id`.
+
+### Module Links (`src/links/`)
+
+| Archivo | Tabla pivote | Relación |
+|---|---|---|
+| `product-subscription-config.ts` | `product_subscription_config_link` | `Product` ↔ `ProductSubscriptionConfig` (1:1) |
+| `subscription-customer.ts` | `subscription_customer` | `Subscription` (`isList: true`) ↔ `Customer` |
+| `subscription-order.ts` | `subscription_order` | `Subscription` ↔ `Order` (`isList: true`, columna extra `cycle_id`) |
 
 ---
 
-## Arquitectura — Workflows
+## 3. Calendario y Modos de Inicio (`src/modules/subscription/utils/calendar.ts`)
 
-### `create-subscription`
+### Modos de ancla (`billing_anchor_mode`)
+- `relative`: suma `interval_count` × `interval_unit` en `plan.timezone` y convierte a UTC.
+- `fixed_month_day`: alinea al día `anchor_day` del mes (si el mes tiene menos días, ajusta al último día del mes; respeta `anchor_cutoff_days`).
+- `fixed_weekday`: alinea al día de la semana ISO (`1` = Lunes .. `7` = Domingo) con `anchor_cutoff_days`.
+- `fixed_year_date`: alinea a `anchor_month` + `anchor_day` del año con `anchor_cutoff_days`.
+- `custom_hook`: delega el cálculo al hook `resolveNextBillingDate`.
 
-Crea la suscripción y sus items. Vincula el customer al subscription via `createRemoteLinkStep`.
-
-**Input:** `{ customer_id, subscription_data: CreateSubscriptionData }`
-
-**Pasos:**
-1. `createSubscriptionStep` → crea Subscription + SubscriptionItems, prepara links
-2. `createRemoteLinkStep` → registra `subscription → customer`
-
-### `create-subscription-order` (renovación)
-
-Orquesta el cobro y creación de la orden de renovación.
-
-**Input:** `{ subscription_id: string }`
-
-**Pasos en orden:**
-
-| # | Step | Qué hace |
-|---|------|----------|
-| 1 | `useQueryGraphStep` | Fetch subscription con items |
-| 2 | `transform` | Extrae `order_id` de `metadata` |
-| 3 | `useQueryGraphStep` (fetch-original-order) | Fetch orden original con direcciones y shipping |
-| 4 | `getCustomerAccountHolderStep` | JOIN en `customer_account_holder` → `account_holder` con Stripe Customer ID |
-| 5 | `createPaymentCollectionsStep` | Nueva payment collection (items + shipping del orden original) |
-| 6 | `getPaymentMethodStep` | `listPaymentMethods` con `{ data: { id: stripeCustomerId } }` |
-| 7 | `createPaymentSessionsWorkflow` | Sesión off-session con el payment method guardado |
-| 8 | `authorizePaymentSessionStep` | Autoriza el cobro en Stripe |
-| 9 | `createSubscriptionOrderStep` | Crea orden usando datos de la orden original como plantilla |
-| 10 | `createRemoteLinkStep` | Links: `order ↔ payment_collection`, `subscription ↔ order` |
-| 11 | `capturePaymentStep` | Captura el pago |
-| 12 | `reserveSubscriptionInventoryStep` | Reservas de inventario (best-effort, no revierte el workflow) |
-| 13 | `updateSubscriptionStep` | Avanza `last_order_date` y `next_order_date` |
-
-**Compensación (rollback):**
-- Si la orden falla → se cancela
-- Si el payment session falla → se revierte la payment collection
-- Si las reservas de inventario fallan → se loguea pero **no revierte** (best-effort)
-
-### `renew-subscription` (renovación con validación de ownership)
-
-Wrapper para renovación desde el storefront. Valida que la suscripción pertenece al customer autenticado antes de ejecutar `create-subscription-order`.
-
-**Input:** `{ subscription_id, customer_id }`
-
-**Pasos:**
-1. `validateSubscriptionOwnershipStep` → verifica el link `subscription → customer`
-2. `runCreateSubscriptionOrderStep` → ejecuta `create-subscription-order`
+### Modos de inicio (`start_mode`)
+- `immediate`: `start_at = now`. Calcula `next_billing_at` para el ciclo 2 y ejecuta `generateSubscriptionDraftWorkflow` inmediatamente para crear el Draft Order del ciclo 1 (`status` pasa a `pending_payment` si es `draft_manual`, o a `active` si es `auto_charge`).
+- `scheduled`: si se pasa `start_at`, se usa esa fecha; si no, se calcula la siguiente fecha de ancla. La suscripción queda `active` con `next_billing_at = start_at` y **no** genera borrador hoy.
 
 ---
 
-## API Routes
+## 4. Workflows y Máquina de Estados (`src/workflows/index.ts`)
 
-### Store (requieren customer autenticado)
+### Planes y Configuración por Producto
+- `createSubscriptionPlanWorkflow` — valida unicidad de `code`, anclas, timezone y `discount_pct`.
+- `updateSubscriptionPlanWorkflow` — valida merge de campos con rollback snapshot.
+- `deleteSubscriptionPlanWorkflow` — soft-delete bloqueado si existen suscripciones no terminales (`pending`, `active`, `pending_payment`, `on_hold`, `pending_cancel`).
+- `upsertProductSubscriptionConfigWorkflow` — crea/actualiza `ProductSubscriptionConfig`, sincroniza relación `manyToMany` con `plans` y enlaza con `Product`.
 
-| Método | Ruta | Workflow / Acción |
-|--------|------|-------------------|
-| `POST` | `/store/customers/me/subscriptions` | `create-subscription` |
-| `GET` | `/store/customers/me/subscriptions` | `query.graph` customer con subscriptions |
-| `GET` | `/store/customers/me/subscriptions/:id` | `getSubscription` + ownership check |
-| `PUT` | `/store/customers/me/subscriptions/:id` | `updateSubscription` + ownership check |
-| `DELETE` | `/store/customers/me/subscriptions/:id` | `cancelSubscriptions` + ownership check |
-| `POST` | `/store/customers/me/subscriptions/:id/renew` | `renew-subscription` (valida ownership) |
+### Suscripciones y Ciclo de Vida
+- `createSubscriptionsWorkflow` — valida productos (`is_subscribable`), planes asignados/activos, política de precios por actor, ejecuta hook `validateSubscriptionItems`, agrupa por `grouping_key`, crea suscripciones + items + links `subscription_customer` y, si `start_mode === "immediate"`, dispara los Draft Orders del ciclo 1 con compensación total ante fallos.
+- `updateSubscriptionWorkflow` — valida ownership (si es actor `customer`), actualiza campos/dirección/envío/plan/items, ejecuta `validateSubscriptionItems` y recalcula `grouping_key`/`next_billing_at`/`end_at` si cambió el plan.
+- `transitionSubscriptionStatusWorkflow` — acciones:
+  - `pause`: `active → on_hold` (aplica `max_customer_suspensions` cuando el actor es `customer`).
+  - `resume`: `on_hold | pending_cancel → active` (recalcula `next_billing_at` si venció y cancela retries pendientes).
+  - `cancel`: inmediato (`→ canceled`) o diferido (`cancel_at_period_end: true` → `pending_cancel` con `end_at = next_billing_at`).
+  - `skip_cycle`: avanza `next_billing_at` un ciclo y aumenta `skipped_cycles_count`; si alcanza `max_skipped_cycles`, mueve a `on_hold`.
+- `expireSubscriptionWorkflow` — expira `active → expired` o finaliza `pending_cancel → canceled` cuando `end_at <= now`.
 
-### Admin (requieren admin autenticado)
-
-| Método | Ruta | Qué hace |
-|--------|------|----------|
-| `POST` | `/admin/subscriptions/:id/renew` | Renueva cualquier suscripción |
-| `POST` | `/admin/subscriptions/process-daily` | Procesa todas las renovaciones del día actual |
+### Facturación Draft-First y Eventos (`src/workflows/billing/`)
+1. `generateSubscriptionDraftWorkflow`:
+   - `acquireSubscriptionCycleStep`: aplica Staging Lock en triggers `scheduled`/`retry` para `auto_charge`; adquiere o reutiliza fila idempotente en `subscription_cycle`.
+   - `resolveSubscriptionPricingContextStep`: resuelve moneda de región, `customer.groups`, email y direcciones sanitizadas.
+   - Hook `expandSubscriptionDraftItems`: permite expandir ítems especiales (ej. `item_type: "bundle"`).
+   - `resolveSubscriptionPricingStep`: consulta precios vía `QueryContext` y aplica `catalog`, `catalog_discount` o `fixed_override`.
+   - `createCleanDraftOrderStep`: crea Draft Order nuevo con `createOrderWorkflow` (`status: "draft"`, `is_draft_order: true`, `metadata.is_subscription = "true"`).
+   - `createPaymentCollectionsStep` + `createRemoteLinkStep`: enlaza `order ↔ payment_collection` y `subscription ↔ order` (con `cycle_id`).
+   - Hook `afterSubscriptionDraftCreated`: permite que plugins externos (ej. `netme-pos`) creen enlaces o metadata adicional.
+   - Si `billing_mode === "auto_charge"`: `resolveCustomerPaymentMethodStep` → `chargeAndConvertDraftStep` (crea sesión `off_session: true, confirm: true, capture_method: "manual"` con `idempotency_key`, autoriza, convierte Draft Order con `convertDraftOrderWorkflow` y captura si no fue auto-capturado, con compensación de reembolso/cancelación).
+   - `finalizeCycleStateStep`:
+     - `draft_manual`: ciclo → `draft_open` (con `grace_expires_at`), suscripción → `pending_payment`, emite `subscription.draft_created`.
+     - `auto_charge`: ciclo → `paid`, incrementa `completed_cycles`, avanza `next_billing_at` (o expira si completó `duration_cycles`/`end_at`), resuelve retries pendientes y emite `subscription.draft_created` + `subscription.cycle_paid`.
+2. `generateCustomerSubscriptionDraftWorkflow`: valida ownership antes de delegar en `generateSubscriptionDraftWorkflow`.
+3. `handleDraftOrderConvertedWorkflow`: disparado por subscriber de `order.placed`; si el pago está `captured`/`completed` marca ciclo `paid`; si está `authorized` marca `payment_authorized` y avanza `next_billing_at` + `completed_cycles` para evitar regeneración duplicada.
+4. `handlePaymentCapturedWorkflow`: disparado por subscriber de `payment.captured`; promueve `payment_authorized → paid` (o completa `draft_open` si se capturó directamente tras conversión).
+5. `handleCycleOrderCanceledWorkflow`: disparado por subscriber de `order.canceled`; marca el ciclo `canceled`, revierte `completed_cycles` si aplicaba, incrementa `skipped_cycles_count` y evalúa `max_skipped_cycles`.
+6. `expireGraceCycleWorkflow`: cuando un ciclo `draft_open` supera `grace_expires_at`, marca el ciclo `skipped`, elimina el Draft Order pendiente, incrementa `skipped_cycles_count` y avanza `next_billing_at` (o mueve a `on_hold` si alcanzó `max_skipped_cycles`).
+7. `handleBillingFailureWorkflow`: registra reintento según `retry_intervals_hours` (`subscription → on_hold`, crea `SubscriptionPaymentRetry`) o marca fallo permanente (`subscription → failed`, `cycle → failed`, emite `subscription.payment_failed_permanently`).
 
 ---
 
-## Jobs (cron)
+## 5. Workflow Hooks y Eventos de Dominio
+
+### Hooks exportados (`@zaamx/medusa-subscriptions/workflows`)
+
+| Hook | Workflows donde se expone | Input payload | Propósito |
+|---|---|---|---|
+| `validateSubscriptionItems` | `createSubscriptionsWorkflow`, `updateSubscriptionWorkflow` | `{ items, plan, plans, plans_by_id, customer_id, region_id, metadata }` | Validar ítems personalizados (ej. selección de hijos en `netme-bundle`) o reglas de negocio del host. Lanzar `MedusaError` para rechazar. |
+| `expandSubscriptionDraftItems` | `generateSubscriptionDraftWorkflow` | `{ items, subscription, plan, currency_code, pricing_context }` | Transformar ítems (`item_type !== "standard"`) en líneas de Draft Order (`ExpandedDraftOrderItem[]`). Si se devuelve array vacío lanza error; retornar `undefined`/`void` usa expansión estándar. |
+| `afterSubscriptionDraftCreated` | `generateSubscriptionDraftWorkflow` | `{ subscription, cycle, draft_order }` | Enlazar el Draft Order recién creado con módulos externos (ej. `mlm_agent_draft_order` en `netme-pos`) o notificaciones. |
+| `resolveNextBillingDate` | `generateSubscriptionDraftWorkflow`, `handleDraftOrderConvertedWorkflow`, `handlePaymentCapturedWorkflow`, `handleCycleOrderCanceledWorkflow`, `expireGraceCycleWorkflow` | `{ subscription, plan, base_date }` | Calcular y retornar la próxima fecha (`Date` o ISO string) cuando `plan.billing_anchor_mode === "custom_hook"`. |
+
+> [!TIP]
+> Cuando `billing_anchor_mode === "custom_hook"`, registra tu handler de `resolveNextBillingDate` en **los 5 workflows** listados arriba para cubrir creación de borrador, conversión POS/checkout, captura diferida, cancelación de orden y expiración de gracia.
+
+### Eventos emitidos (`SubscriptionWorkflowEvents`)
+
+- `subscription.created`
+- `subscription.draft_created`
+- `subscription.cycle_paid`
+- `subscription.cycle_authorized`
+- `subscription.cycle_skipped`
+- `subscription.cycle_canceled`
+- `subscription.status_changed`
+- `subscription.expired`
+- `subscription.payment_failed_permanently`
+
+---
+
+## 6. Subscribers y Scheduled Jobs
+
+### Subscribers (`src/subscribers/`)
+
+| Archivo | Evento | Acción |
+|---|---|---|
+| `draft-order-converted.ts` | `order.placed` (`OrderWorkflowEvents.PLACED`) | Ejecuta `handleDraftOrderConvertedWorkflow` si existe un ciclo `draft_open` asociado |
+| `payment-captured.ts` | `payment.captured` (`PaymentEvents.CAPTURED`) | Ejecuta `handlePaymentCapturedWorkflow` para promover ciclos a `paid` |
+| `order-canceled.ts` | `order.canceled` (`OrderWorkflowEvents.CANCELED`) | Ejecuta `handleCycleOrderCanceledWorkflow` |
+
+### Scheduled Jobs (`src/jobs/`)
+
+Todos los jobs usan paginación por cursor (`id > lastId`, orden `id ASC`) para no omitir registros al mutar estados durante el recorrido:
 
 | Job | Schedule | Qué hace |
-|-----|----------|----------|
-| `create-subscription-orders` | `0 1 * * *` (01:00 AM UTC) | Busca activas con `next_order_date = hoy`, ejecuta renovación. Hasta 5 reintentos con 1 día de espera entre cada uno |
-| `expire-subscriptions` | `30 1 * * *` (01:30 AM UTC) | Marca como `expired` las que tienen `expiration_date = hoy` |
-
-> Los jobs solo corren si el servidor Medusa tiene el **worker activo**.
-> Con `medusa start` el scheduler está habilitado por defecto.
-> En deployments separados usar `medusa worker`.
+|---|---|---|
+| `process-due-subscriptions.ts` | `0 1 * * *` | Procesa suscripciones `active` con `next_billing_at <= now`. Respeta Staging Lock para `auto_charge` y delega fallos a `handleBillingFailureWorkflow`. |
+| `process-expirations-and-grace.ts` | `30 1 * * *` | Fase 1: expira `active`/`pending_cancel` con `end_at <= now`. Fase 2: omite ciclos `draft_open` con `grace_expires_at <= now` vía `expireGraceCycleWorkflow`. |
+| `process-payment-retries.ts` | `0 * * * *` | Reintenta suscripciones `on_hold` con `payment_retry_at <= now` (respetando Staging Lock). |
 
 ---
 
-## Resolución del account_holder
+## 7. Staging Lock (`src/modules/subscription/utils/plugin-options.ts`)
 
-El `account_holder` es un link cross-módulo (Payment module ↔ Customer module). `query.graph({ entity: "customer" })` falla porque el `CustomerModuleService` lo trata como relación ORM y no lo tiene.
-
-**Solución implementada:** JOIN directo con Knex en las tablas del link:
-
-```sql
-SELECT ah.id, ah.provider_id, ah.data
-FROM account_holder ah
-JOIN customer_account_holder cah ON cah.account_holder_id = ah.id
-WHERE cah.customer_id = $1
-  AND cah.deleted_at IS NULL
-  AND ah.deleted_at IS NULL
-LIMIT 1
-```
-
-El `ah.data.id` es el Stripe Customer ID (`cus_xxx`) que se pasa a `listPaymentMethods`.
+`assertAutoBillingAllowed(options)` bloquea ejecuciones automáticas (`trigger: "scheduled" | "retry"`) cuando `billing_mode === "auto_charge"` si:
+- `auto_billing_enabled !== true` (`reason: "auto_billing_disabled"`), o
+- `allowed_environment` está configurado y no coincide exactamente con `process.env.APP_ENV ?? process.env.NODE_ENV` (`reason: "environment_mismatch"`).
 
 ---
 
-## Reservas de inventario
+## 8. Migraciones (`src/modules/subscription/migrations/`)
 
-El step `reserveSubscriptionInventoryStep` es **best-effort**:
-
-1. Resuelve el `stock_location` siguiendo la cadena: `shipping_option → service_zone → fulfillment_set → stock_location`
-2. Si no encuentra location por shipping_option, usa la primera location disponible
-3. Crea reservas vía `IInventoryService.createReservationItems`
-4. Si cualquier paso falla, loguea un warning pero **no revierte el workflow** — la orden sigue válida y el admin puede allocate manualmente
-
----
-
-## Migraciones
-
-| Migración | Cambio |
-|-----------|--------|
-| `Migration20250129183505` | Crea tablas `subscription` y `subscription_item` |
-| `Migration20250329073250` | Agrega `weekly` al enum de `interval` |
+| Migración | Descripción |
+|---|---|
+| `Migration20250129183505` | Crea tablas base v1 `subscription` y `subscription_item` |
+| `Migration20250329073250` | Agrega `weekly` al enum `interval` v1 |
+| `Migration20261208000001` | Crea `product_subscription_config`, `subscription_plan`, `product_subscription_plan`, `subscription_cycle` (con `UQ_subscription_cycle_key`), `subscription_payment_retry`; actualiza aditivamente `subscription` y `subscription_item` preservando todas las filas v1 |

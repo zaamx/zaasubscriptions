@@ -1,150 +1,198 @@
-# @zaamx/medusa-subscriptions — Guía de uso
+# @zaamx/medusa-subscriptions — Guía de Uso (v2.0.0)
 
-## Prerequisitos
-
-- Medusa v2.7.0 o superior
-- PostgreSQL
-- Stripe configurado con soporte de pagos off-session (`setup_future_usage`)
-- El servidor Medusa debe correr con el **worker activo** para que los cron jobs funcionen
+Guía práctica de configuración, endpoints Admin/Store, Admin UI, extensión mediante hooks y migración desde v1.
 
 ---
 
-## Instalación
+## 1. Requisitos e Instalación
+
+- MedusaJS `2.14.2` o superior
+- Node.js `>= 20` y PostgreSQL
+- Worker/Scheduler activo (`medusa start` o `medusa worker`) para cron jobs
 
 ```bash
-# En el proyecto Medusa principal
-npx medusa plugin:add @zaamx/medusa-subscriptions
+# Instalar o vincular en el proyecto Medusa host
+yarn add @zaamx/medusa-subscriptions
 npx medusa db:migrate
 ```
 
-Registrar en `medusa-config.ts`:
+Registrar el plugin en `medusa-config.ts` dentro de **`plugins:`** (nunca en `modules:`):
 
 ```ts
-modules: [
-  {
-    resolve: "@zaamx/medusa-subscriptions",
-    options: {},
-  },
-]
+import { defineConfig } from "@medusajs/framework/utils"
+
+export default defineConfig({
+  plugins: [
+    {
+      resolve: "@zaamx/medusa-subscriptions",
+      options: {
+        auto_billing_enabled: process.env.SUBSCRIPTIONS_BILLING_ENABLED === "true",
+        allowed_environment: process.env.SUBSCRIPTIONS_ALLOWED_ENV,
+        default_timezone: "UTC",
+        default_billing_mode: "draft_manual",
+        default_grace_days: 7,
+        max_customer_suspensions: 3,
+        retry_intervals_hours: [12, 12, 24, 48, 72],
+      },
+    },
+  ],
+})
 ```
 
+### Opciones de configuración y valores por defecto
+
+| Opción | Default | Descripción |
+|---|---|---|
+| `auto_billing_enabled` | `false` | Habilita cobros off-session automáticos en cron/reintentos (Staging Lock) |
+| `allowed_environment` | `undefined` | Si se define (ej. `"production"`), exige que `APP_ENV` o `NODE_ENV` coincida |
+| `default_timezone` | `"UTC"` | Zona horaria IANA por defecto para planes y backfill |
+| `default_billing_mode` | `"draft_manual"` | Modo por defecto (`"draft_manual"` \| `"auto_charge"`) |
+| `default_grace_days` | `7` | Días de gracia si un plan no especifica valor distinto |
+| `max_customer_suspensions` | `3` | Máximo de pausas (`pause`) permitidas al cliente (los admins no tienen límite) |
+| `billing_cron` | `"0 1 * * *"` | Expresión cron configurada para facturación diaria |
+| `expiration_cron` | `"30 1 * * *"` | Expresión cron configurada para expiraciones y gracia |
+| `retry_intervals_hours` | `[12, 12, 24, 48, 72]` | Intervalos dunning en horas antes de marcar `failed` |
+
 ---
 
-## Conceptos clave
+## 2. Interfaz de Administración (Admin UI)
 
-| Concepto | Descripción |
-|----------|-------------|
-| **Cadencia** | Siempre cada 4 semanas, fecha alineada al lunes siguiente |
-| **`interval`** | Requerido por el schema (`"weekly"`), pero el backend ignora su valor. Usa siempre `"weekly"` |
-| **`period`** | Número de ciclos antes de expirar. Ej: `6` = 6 renovaciones ≈ 24 semanas |
-| **`items`** | Blueprint de productos almacenado en `SubscriptionItem`. Las renovaciones usan estos items, no la orden original |
-| **`metadata.order_id`** | ID de la orden original del checkout. El workflow de renovación usa esta orden para reutilizar región, dirección, shipping y moneda |
-| **Payment provider** | Stripe por defecto (`pp_stripe_stripe`). Sobreescribir con `metadata.payment_provider_id` |
+El plugin inyecta automáticamente en el panel de Medusa Admin (`/app`):
+
+1. **Product Details Widget (`product.details.after`):** En la vista de cualquier producto permite activar `Subscribable`, marcar `Subscription Only`, seleccionar los planes permitidos y definir el `Default Plan`.
+2. **Subscription Plans (`/app/subscriptions/plans`):** CRUD completo para crear, editar, activar/archivar o eliminar planes (`interval_unit`, `interval_count`, `duration_cycles`, `billing_anchor_mode`, `anchor_day`, `anchor_month`, `anchor_cutoff_days`, `timezone`, `pricing_mode`, `discount_pct`, `default_billing_mode`, `grace_days`, `max_skipped_cycles`).
+3. **Subscriptions List (`/app/subscriptions`) y Detail (`/app/subscriptions/:id`):** Filtros por `status`, `billing_mode`, `customer_id`; detalle con contexto, items, historial de ciclos (con enlace directo al Draft Order o Order convertido), historial de reintentos y acciones: `Generate Draft`, `Pause`, `Resume`, `Skip Cycle`, `Cancel at Period End` y `Cancel Now`.
 
 ---
 
-## Endpoints Store
+## 3. Endpoints Admin (`/admin/*`)
 
-Todos requieren customer autenticado (`Authorization: Bearer <token>` + `x-publishable-api-key`).
+Requieren autenticación de administrador (`Authorization: Bearer <admin_token>`).
 
-### Crear suscripción
+### Planes de suscripción
 
-`POST /store/customers/me/subscriptions`
+| Método | Ruta | Descripción |
+|---|---|---|
+| `GET` | `/admin/subscription-plans` | Listar planes (soporta `q`, `active`, `scope`, `interval_unit`, `pricing_mode`, `limit`, `offset`) |
+| `POST` | `/admin/subscription-plans` | Crear plan |
+| `GET` | `/admin/subscription-plans/:id` | Obtener detalle de plan |
+| `POST` | `/admin/subscription-plans/:id` | Actualizar plan |
+| `DELETE` | `/admin/subscription-plans/:id` | Soft-delete (bloqueado si tiene suscripciones no terminales) |
+
+Ejemplo — crear plan mensual con día fijo y plan con 10% de descuento:
+
+```bash
+# Plan relativo cada 30 días con 10% de descuento
+curl -X POST 'http://localhost:9000/admin/subscription-plans' \
+  -H 'Authorization: Bearer <admin_token>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "Mensual (+30 días) -10%",
+    "code": "monthly_30d_10pct",
+    "interval_unit": "day",
+    "interval_count": 30,
+    "billing_anchor_mode": "relative",
+    "pricing_mode": "catalog_discount",
+    "discount_pct": 10,
+    "default_billing_mode": "draft_manual",
+    "grace_days": 7,
+    "timezone": "America/Mexico_City"
+  }'
+
+# Plan mensual día 5 fijo
+curl -X POST 'http://localhost:9000/admin/subscription-plans' \
+  -H 'Authorization: Bearer <admin_token>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "Mensual Día 5",
+    "code": "monthly_day_5",
+    "interval_unit": "month",
+    "interval_count": 1,
+    "billing_anchor_mode": "fixed_month_day",
+    "anchor_day": 5,
+    "anchor_cutoff_days": 2,
+    "pricing_mode": "catalog",
+    "default_billing_mode": "draft_manual"
+  }'
+```
+
+### Configuración por producto
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| `GET` | `/admin/products/:id/subscription-config` | Consultar configuración y planes asignados al producto |
+| `POST` | `/admin/products/:id/subscription-config` | Crear o actualizar `is_subscribable`, `subscription_only`, `plan_ids` y `default_plan_id` |
+
+```bash
+curl -X POST 'http://localhost:9000/admin/products/prod_01.../subscription-config' \
+  -H 'Authorization: Bearer <admin_token>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "is_subscribable": true,
+    "subscription_only": false,
+    "plan_ids": ["plan_01A...", "plan_01B..."],
+    "default_plan_id": "plan_01A..."
+  }'
+```
+
+### Suscripciones y operaciones
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| `GET` | `/admin/subscriptions` | Listar suscripciones (filtros: `status`, `customer_id`, `plan_id`, `billing_mode`, `region_id`, `sales_channel_id`) |
+| `POST` | `/admin/subscriptions` | Crear suscripción(es) agrupadas por ciclo (permite `override_unit_price` si el plan usa `fixed_override`) |
+| `GET` | `/admin/subscriptions/:id` | Detalle completo con `plan`, `items`, `cycles` y `payment_retries` |
+| `POST` | `/admin/subscriptions/:id` | Actualizar `items`, `plan_id`, dirección, envío, `billing_mode` o `metadata` |
+| `POST` | `/admin/subscriptions/:id/pause` | Pausar (`{ "reason"?: string }`) |
+| `POST` | `/admin/subscriptions/:id/resume` | Reanudar (`{ "reason"?: string }`) |
+| `POST` | `/admin/subscriptions/:id/skip-cycle` | Saltar próximo ciclo (`{ "reason"?: string }`) |
+| `POST` | `/admin/subscriptions/:id/cancel` | Cancelar (`{ "cancel_at_period_end"?: boolean, "reason"?: string }`) |
+| `POST` | `/admin/subscriptions/:id/generate-draft` | Generar Draft Order del ciclo actual (`{ "trigger"?: "scheduled"\|"immediate"\|"manual_early"\|"retry", "force_cycle_key"?: string }`) |
+| `POST` | `/admin/subscriptions/process-due` | Ejecutar lote de suscripciones vencidas (`{ "now"?: string, "page_size"?: number }`) |
+| `POST` | `/admin/subscriptions/migrate-legacy` | Backfill v1 → v2 (`{ "dry_run"?: boolean, "default_billing_mode"?: "draft_manual"\|"auto_charge" }`) |
+
+---
+
+## 4. Endpoints Store (`/store/*`)
+
+Requieren `x-publishable-api-key`. Los endpoints bajo `/store/customers/me/subscriptions*` requieren además sesión/JWT de customer (`Authorization: Bearer <customer_token>`).
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| `GET` | `/store/products/:id/subscription-config` | Público con publishable key. Retorna `is_subscribable`, `subscription_only` y únicamente los planes activos |
+| `GET` | `/store/customers/me/subscriptions` | Lista las suscripciones del cliente autenticado |
+| `POST` | `/store/customers/me/subscriptions` | Crea una suscripción por cada `grouping_key` distinto. Rechaza con HTTP `400` cualquier campo no permitido como `unit_price`, `override_unit_price`, `status` o `customer_id` |
+| `GET` | `/store/customers/me/subscriptions/:id` | Detalle de suscripción propia (`404` si pertenece a otro cliente) |
+| `POST` | `/store/customers/me/subscriptions/:id` | Actualiza campos permitidos (`items`, `plan_id`, `region_id`, direcciones, `shipping_option_id`, `billing_mode`, `payment_provider_id`, `payment_method_id`, `metadata`) validando ownership |
+| `DELETE` | `/store/customers/me/subscriptions/:id` | Cancela suscripción (admite `cancel_at_period_end` y `reason` en body o query) |
+| `POST` | `/store/customers/me/subscriptions/:id/pause` | Pausa suscripción (sujeto a `max_customer_suspensions`) |
+| `POST` | `/store/customers/me/subscriptions/:id/resume` | Reanuda suscripción |
+| `POST` | `/store/customers/me/subscriptions/:id/skip-cycle` | Omite el siguiente ciclo |
+| `POST` | `/store/customers/me/subscriptions/:id/generate-draft` | Genera bajo demanda el borrador limpio del ciclo actual (`manual_early`) |
+
+Ejemplo Store — crear suscripción con inicio inmediato y dos planes distintos (genera 2 suscripciones y 2 Draft Orders):
 
 ```bash
 curl -X POST 'http://localhost:9000/store/customers/me/subscriptions' \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <customer_token>' \
-  -H 'x-publishable-api-key: <key>' \
+  -H 'x-publishable-api-key: <publishable_key>' \
   -d '{
-    "interval": "weekly",
-    "period": 6,
+    "region_id": "reg_01...",
+    "shipping_option_id": "so_01...",
+    "shipping_address_id": "cuaddr_01...",
+    "billing_mode": "draft_manual",
+    "start_mode": "immediate",
     "items": [
       {
-        "variant_id": "variant_01JMR4J3JDRR57WDE6GTX3QD8Z",
-        "title": "Complex",
+        "variant_id": "variant_01A...",
         "quantity": 1,
-        "unit_price": 200,
-        "metadata": {
-          "thumbnail": "https://example.com/img.png"
-        }
-      }
-    ],
-    "metadata": {
-      "order_id": "order_01JMX1H886GD04HQ0Q8BK76GA1"
-    }
-  }'
-```
-
-> `metadata.order_id` es el ID de la orden completada en el checkout. El workflow de renovación usa esa orden como plantilla (región, dirección, shipping, moneda). **Sin este campo, las renovaciones fallarán.**
-
-Respuesta:
-
-```json
-{
-  "subscription": {
-    "id": "01JMX1H886GD04HQ0Q8BK76GA1",
-    "status": "active",
-    "interval": "weekly",
-    "period": 6,
-    "subscription_date": "2025-07-04T14:34:07.518Z",
-    "next_order_date": "2025-08-04T06:00:00.000Z",
-    "expiration_date": "2025-10-27T06:00:00.000Z",
-    "items": [...],
-    "metadata": { "order_id": "order_01JMX1H886GD04HQ0Q8BK76GA1" }
-  }
-}
-```
-
----
-
-### Listar suscripciones del customer
-
-`GET /store/customers/me/subscriptions`
-
-```bash
-curl 'http://localhost:9000/store/customers/me/subscriptions' \
-  -H 'Authorization: Bearer <token>' \
-  -H 'x-publishable-api-key: <key>'
-```
-
-Respuesta: objeto `customer` con `subscriptions` anidadas.
-
----
-
-### Obtener suscripción por ID
-
-`GET /store/customers/me/subscriptions/:id`
-
-Solo accesible si la suscripción pertenece al customer autenticado (validación de ownership). Retorna `403` si no.
-
-```bash
-curl 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
-  -H 'Authorization: Bearer <token>' \
-  -H 'x-publishable-api-key: <key>'
-```
-
----
-
-### Actualizar suscripción
-
-`PUT /store/customers/me/subscriptions/:id`
-
-Permite cambiar `period`, `metadata` o reemplazar el listado de items (se reemplaza completo, no es patch). Validación de ownership incluida.
-
-```bash
-curl -X PUT 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer <token>' \
-  -H 'x-publishable-api-key: <key>' \
-  -d '{
-    "period": 8,
-    "items": [
+        "plan_id": "plan_monthly_30d"
+      },
       {
-        "variant_id": "variant_01JMR4J3JDRR57WDE6GTX3QD8Z",
-        "title": "Complex",
+        "variant_id": "variant_01B...",
         "quantity": 2,
-        "unit_price": 200
+        "plan_id": "plan_monthly_day5"
       }
     ]
   }'
@@ -152,222 +200,93 @@ curl -X PUT 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
 
 ---
 
-### Cancelar suscripción
+## 5. Flujo Draft-First con POS / Checkout
 
-`DELETE /store/customers/me/subscriptions/:id`
+1. Al generarse un ciclo en modo `draft_manual`, se crea un **Draft Order** (`is_draft_order: true`, `status: "draft"`) con su `PaymentCollection` asociada y `metadata.is_subscription = "true"`.
+2. El borrador aparece automáticamente en `GET /admin/draft-orders` (y en el POS self-service si `@zaamx/netme-pos` registra el hook `afterSubscriptionDraftCreated`).
+3. Cuando el operador cobra en caja o storefront y ejecuta `POST /admin/draft-orders/:id/convert-to-order`:
+   - El subscriber de `order.placed` (`draft-order-converted`) inspecciona los pagos:
+     - Si el pago está **autorizado** (por ejemplo, tras `mark-as-paid` / `authorizePaymentCollectionWorkflow`), marca el ciclo como `payment_authorized`, devuelve la suscripción a `active`, incrementa `completed_cycles` y avanza `next_billing_at` para evitar regenerar un segundo borrador.
+     - Si el pago ya está **capturado**, marca el ciclo como `paid` y completa los mismos contadores.
+4. Al capturarse posteriormente un pago autorizado, el subscriber de `payment.captured` (`payment-captured`) promueve el ciclo de `payment_authorized` a `paid` registrando `paid_at`.
 
-Transiciona a `canceled` y limpia `next_order_date`. Validación de ownership incluida.
+---
+
+## 6. Extensión desde Plugins Hermanos o Proyecto Host
+
+Importa los workflows desde `@zaamx/medusa-subscriptions/workflows` en `src/workflows/hooks/*.ts` del plugin o proyecto host:
+
+```ts
+import {
+  createSubscriptionsWorkflow,
+  updateSubscriptionWorkflow,
+  generateSubscriptionDraftWorkflow,
+  handleDraftOrderConvertedWorkflow,
+  handlePaymentCapturedWorkflow,
+  handleCycleOrderCanceledWorkflow,
+  expireGraceCycleWorkflow,
+} from "@zaamx/medusa-subscriptions/workflows"
+
+// 1. Validar ítems especiales (ej. netme-bundle)
+createSubscriptionsWorkflow.hooks.validateSubscriptionItems(async (payload, { container }) => {
+  // validar payload.items (ej. item.item_type === "bundle")
+})
+updateSubscriptionWorkflow.hooks.validateSubscriptionItems(async (payload, { container }) => {
+  // validar al editar items
+})
+
+// 2. Expandir ítems en líneas de Draft Order
+generateSubscriptionDraftWorkflow.hooks.expandSubscriptionDraftItems(async (payload, { container }) => {
+  // retornar array de líneas si hay ítems especiales, o undefined para flujo estándar
+})
+
+// 3. Vincular Draft Orders creados a módulos externos (ej. netme-pos mlm_agent_draft_order)
+generateSubscriptionDraftWorkflow.hooks.afterSubscriptionDraftCreated(async ({ subscription, cycle, draft_order }, { container }) => {
+  // crear remote link o notificación
+})
+
+// 4. Resolver calendario custom (cuando plan.billing_anchor_mode === "custom_hook")
+const resolveCustomDate = async ({ subscription, plan, base_date }, { container }) => {
+  return nextDateUtc
+}
+generateSubscriptionDraftWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
+handleDraftOrderConvertedWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
+handlePaymentCapturedWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
+handleCycleOrderCanceledWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
+expireGraceCycleWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
+```
+
+---
+
+## 7. Procedimiento de Backfill v1 → v2 (`migrate-legacy`)
+
+Para entornos que ya tenían `@zaamx/medusa-subscriptions` v1 en producción:
+
+1. Actualizar el plugin a v2.0.0 en `medusa-config.ts` (bajo `plugins:`, dejando `auto_billing_enabled: false` durante la validación).
+2. Ejecutar `npx medusa db:migrate`. Cuando pregunte por eliminar tablas de links antiguos (`subscriptionmodule_subscription_customer_customer`, etc.), **no seleccionar ninguna** y presionar `Enter`.
+3. Ejecutar primero en modo simulación (`dry_run: true`):
 
 ```bash
-curl -X DELETE 'http://localhost:9000/store/customers/me/subscriptions/01JMX...' \
-  -H 'Authorization: Bearer <token>' \
-  -H 'x-publishable-api-key: <key>'
+curl -X POST 'http://localhost:9000/admin/subscriptions/migrate-legacy' \
+  -H 'Authorization: Bearer <admin_token>' \
+  -H 'Content-Type: application/json' \
+  -d '{ "dry_run": true }'
 ```
 
----
-
-### Renovar manualmente (cliente)
-
-`POST /store/customers/me/subscriptions/:id/renew`
-
-Permite al cliente disparar una renovación inmediata de su suscripción. Valida ownership y ejecuta el workflow completo (cobro + orden + inventario).
+4. Revisar el conteo devuelto (`migrated_ready`, `migrated_on_hold`, `bundles_converted`, `details`).
+5. Ejecutar el backfill real (`dry_run: false`):
 
 ```bash
-curl -X POST 'http://localhost:9000/store/customers/me/subscriptions/01JMX.../renew' \
-  -H 'Authorization: Bearer <token>' \
-  -H 'x-publishable-api-key: <key>'
+curl -X POST 'http://localhost:9000/admin/subscriptions/migrate-legacy' \
+  -H 'Authorization: Bearer <admin_token>' \
+  -H 'Content-Type: application/json' \
+  -d '{ "dry_run": false, "default_billing_mode": "draft_manual" }'
 ```
 
-Respuesta:
-
-```json
-{
-  "order": {
-    "id": "order_01KRHFRJYWD1...",
-    "status": "pending",
-    ...
-  }
-}
-```
-
----
-
-## Endpoints Admin
-
-Requieren admin autenticado (`Authorization: Bearer <admin_token>`).
-
-### Renovar suscripción específica
-
-`POST /admin/subscriptions/:id/renew`
-
-Renueva cualquier suscripción sin validar ownership. Útil para procesar manualmente las del backlog.
-
-```bash
-curl -X POST 'http://localhost:9000/admin/subscriptions/01JMX.../renew' \
-  -H 'Authorization: Bearer <admin_token>'
-```
-
-Respuesta:
-
-```json
-{
-  "order": { "id": "order_01KRH...", ... }
-}
-```
-
----
-
-### Procesar renovaciones del día
-
-`POST /admin/subscriptions/process-daily`
-
-Busca todas las suscripciones activas con `next_order_date = hoy` y ejecuta el workflow de renovación para cada una. Equivalente manual al cron job de las 01:00 AM.
-
-```bash
-curl -X POST 'http://localhost:9000/admin/subscriptions/process-daily' \
-  -H 'Authorization: Bearer <admin_token>'
-```
-
-Respuesta:
-
-```json
-{
-  "processed": 28,
-  "succeeded": 26,
-  "failed_count": 2,
-  "failed": [
-    {
-      "subscription_id": "01KNJ...",
-      "error": "No saved payment method found for provider pp_stripe_stripe"
-    }
-  ]
-}
-```
-
----
-
-## Flujo de renovación automática (cron)
-
-```
-01:00 AM UTC — create-subscription-orders
-  → Busca activas con next_order_date = hoy
-  → Para cada una ejecuta create-subscription-order workflow:
-      1. Lee subscription + items de la BD
-      2. Lee orden original (metadata.order_id) → región, dirección, shipping
-      3. Resuelve account_holder del customer (JOIN en customer_account_holder)
-      4. Obtiene el payment method guardado en Stripe
-      5. Crea payment collection + sesión off-session
-      6. Autoriza el cobro
-      7. Crea la orden de renovación
-      8. Vincula orden ↔ payment_collection y subscription ↔ order
-      9. Captura el pago
-     10. Crea reservas de inventario (best-effort)
-     11. Avanza last_order_date y next_order_date
-  → Si falla: reintenta hasta 5 veces, 1 día de espera entre reintentos
-
-01:30 AM UTC — expire-subscriptions
-  → Busca activas con expiration_date = hoy
-  → Las marca como expired
-```
-
----
-
-## Configuración del worker (producción)
-
-Los cron jobs requieren que el proceso worker esté activo:
-
-```bash
-# Opción 1: API + scheduler en el mismo proceso
-medusa start
-
-# Opción 2: Procesos separados
-medusa develop          # API
-medusa worker           # worker + scheduler en proceso aparte
-```
-
-En Railway, Render, ECS u otras plataformas: crear un segundo proceso/servicio con el comando `medusa worker`.
-
----
-
-## Integración en el storefront
-
-### Requisitos previos del checkout
-
-Para que la renovación funcione, el cliente debe:
-
-1. Completar un checkout con Stripe donde el pago tenga `setup_future_usage: "off_session"`. Esto guarda el método de pago para cobros futuros sin intervención del usuario.
-2. La orden resultante debe pasarse como `metadata.order_id` al crear la suscripción.
-
-### Ejemplo de creación de suscripción post-checkout
-
-```javascript
-// Después de completar el checkout y obtener el order_id
-async function createSubscription({ orderId, items, token, publishableKey }) {
-  const response = await fetch('/store/customers/me/subscriptions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-      'x-publishable-api-key': publishableKey,
-    },
-    body: JSON.stringify({
-      interval: 'weekly',
-      period: 6,
-      items: items.map(item => ({
-        variant_id: item.variant_id,
-        title: item.title,
-        quantity: item.quantity,
-        unit_price: item.unit_price,
-        metadata: item.metadata ?? null,
-      })),
-      metadata: {
-        order_id: orderId,  // REQUERIDO para renovaciones
-      },
-    }),
-  })
-  return response.json()
-}
-```
-
-### Actualizar items (reemplaza el array completo)
-
-```javascript
-async function updateSubscriptionItems(subscriptionId, newItems, token, publishableKey) {
-  const response = await fetch(
-    `/store/customers/me/subscriptions/${subscriptionId}`,
-    {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
-        'x-publishable-api-key': publishableKey,
-      },
-      body: JSON.stringify({ items: newItems }),
-    }
-  )
-  return response.json()
-}
-```
-
----
-
-## Errores comunes
-
-| Error | Causa | Solución |
-|-------|-------|----------|
-| `[workflow:2] Subscription has no original order reference in metadata.order_id` | La suscripción se creó sin `metadata.order_id` | Pasar `order_id` al crear la suscripción |
-| `[workflow:3] Orden original no encontrada en BD` | El `order_id` en metadata no existe | Verificar que la orden existe en la BD |
-| `[workflow:5] Customer no tiene account_holder` | El cliente no completó un checkout con Stripe off-session | El cliente debe comprar primero con `setup_future_usage: "off_session"` |
-| `No saved payment method found for provider pp_stripe_stripe` | El cliente no tiene tarjeta guardada en Stripe | Verificar que el customer tiene un `account_holder` con payment methods en Stripe |
-| `Subscription does not belong to this customer` | Intento de acceso a suscripción ajena | Error de autorización — 403 |
-| `⚠️ Error al crear reservas` (log warning) | Fallo en reservas de inventario | La orden se crea igual. El admin puede hacer allocate manual desde el dashboard |
-
----
-
-## Notas para el equipo de frontend
-
-1. **`order_id` en metadata es obligatorio** para que funcionen las renovaciones. El campo `cart_id` que existía antes ya no se usa.
-2. El `unit_price` de los `items` es el precio que se cobrará en cada renovación. Si los precios cambian, actualizar la suscripción con `PUT`.
-3. Las direcciones de envío de las renovaciones vienen de la orden original. Si el cliente cambia su dirección en el perfil, no afecta las renovaciones activas.
-4. El `period` es el número de renovaciones, no semanas. `period: 6` = 6 lunes = aproximadamente 6 meses.
-5. La cancelación con `DELETE` es inmediata e irreversible desde el API.
+Qué realiza el backfill de forma **idempotente**:
+- Crea (si no existe) el plan `legacy_4w_monday` (`week`, `4`, `fixed_weekday`, `anchor_day: 1`).
+- Resuelve `customer_id` desde `public.subscriptionmodule_subscription_customer_customer` y crea los links en `subscription_customer`.
+- Resuelve contexto de orden (`region_id`, `sales_channel_id`, `currency_code`, `shipping_option_id`, `shipping_address_snapshot`) usando `metadata.order_id` o la última orden no cancelada del cliente.
+- Resuelve `product_id` en los items y convierte bundles v1 (`metadata.is_bundle === true` + `metadata.bundle_items`) a `item_type: "bundle"` + `item_config: { bundle_children }`.
+- Las suscripciones activas con datos completos quedan `active` con `next_billing_at` calculado; las activas sin items (`no_items`) o sin contexto de orden (`missing_order_context`) pasan de forma segura a `on_hold`.
+- Una segunda ejecución de `migrate-legacy` omite todas las filas migradas (`skipped_already_migrated`) sin generar duplicados.
