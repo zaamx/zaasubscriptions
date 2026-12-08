@@ -149,16 +149,17 @@ Registra intentos dunning para `auto_charge`: `attempt_number`, `status` (`pendi
    - `createCleanDraftOrderStep`: crea Draft Order nuevo con `createOrderWorkflow` (`status: "draft"`, `is_draft_order: true`, `metadata.is_subscription = "true"`).
    - `createPaymentCollectionsStep` + `createRemoteLinkStep`: enlaza `order ↔ payment_collection` y `subscription ↔ order` (con `cycle_id`).
    - Hook `afterSubscriptionDraftCreated`: permite que plugins externos (ej. `netme-pos`) creen enlaces o metadata adicional.
-   - Si `billing_mode === "auto_charge"`: `resolveCustomerPaymentMethodStep` → `chargeAndConvertDraftStep` (crea sesión `off_session: true, confirm: true, capture_method: "manual"` con `idempotency_key`, autoriza, convierte Draft Order con `convertDraftOrderWorkflow` y captura si no fue auto-capturado, con compensación de reembolso/cancelación).
+   - Si `billing_mode === "auto_charge"`: Hook `beforeSubscriptionDraftConvert` (si lanza `MedusaError`, aborta antes de tocar pagos o convertir el borrador) → `resolveCustomerPaymentMethodStep` → `chargeAndConvertDraftStep` (crea sesión `off_session: true, confirm: true, capture_method: "manual"` con `idempotency_key`, autoriza, convierte Draft Order con `convertDraftOrderWorkflow` y captura si no fue auto-capturado, con compensación de reembolso/cancelación).
    - `finalizeCycleStateStep`:
      - `draft_manual`: ciclo → `draft_open` (con `grace_expires_at`), suscripción → `pending_payment`, emite `subscription.draft_created`.
      - `auto_charge`: ciclo → `paid`, incrementa `completed_cycles`, avanza `next_billing_at` (o expira si completó `duration_cycles`/`end_at`), resuelve retries pendientes y emite `subscription.draft_created` + `subscription.cycle_paid`.
 2. `generateCustomerSubscriptionDraftWorkflow`: valida ownership antes de delegar en `generateSubscriptionDraftWorkflow`.
-3. `handleDraftOrderConvertedWorkflow`: disparado por subscriber de `order.placed`; si el pago está `captured`/`completed` marca ciclo `paid`; si está `authorized` marca `payment_authorized` y avanza `next_billing_at` + `completed_cycles` para evitar regeneración duplicada.
-4. `handlePaymentCapturedWorkflow`: disparado por subscriber de `payment.captured`; promueve `payment_authorized → paid` (o completa `draft_open` si se capturó directamente tras conversión).
-5. `handleCycleOrderCanceledWorkflow`: disparado por subscriber de `order.canceled`; marca el ciclo `canceled`, revierte `completed_cycles` si aplicaba, incrementa `skipped_cycles_count` y evalúa `max_skipped_cycles`.
-6. `expireGraceCycleWorkflow`: cuando un ciclo `draft_open` supera `grace_expires_at`, marca el ciclo `skipped`, elimina el Draft Order pendiente, incrementa `skipped_cycles_count` y avanza `next_billing_at` (o mueve a `on_hold` si alcanzó `max_skipped_cycles`).
-7. `handleBillingFailureWorkflow`: registra reintento según `retry_intervals_hours` (`subscription → on_hold`, crea `SubscriptionPaymentRetry`) o marca fallo permanente (`subscription → failed`, `cycle → failed`, emite `subscription.payment_failed_permanently`).
+3. `convertSubscriptionDraftWorkflow`: carga el ciclo/suscripción/Draft Order, ejecuta el hook `beforeSubscriptionDraftConvert` y delega la conversión en `convertDraftOrderWorkflow.runAsStep` para que flujos manuales/POS compartan la misma guarda que `auto_charge`.
+4. `handleDraftOrderConvertedWorkflow`: disparado por subscriber de `order.placed`; si el pago está `captured`/`completed` marca ciclo `paid`; si está `authorized` marca `payment_authorized` y avanza `next_billing_at` + `completed_cycles` para evitar regeneración duplicada.
+5. `handlePaymentCapturedWorkflow`: disparado por subscriber de `payment.captured`; promueve `payment_authorized → paid` (o completa `draft_open` si se capturó directamente tras conversión).
+6. `handleCycleOrderCanceledWorkflow`: disparado por subscriber de `order.canceled`; marca el ciclo `canceled`, revierte `completed_cycles` si aplicaba, incrementa `skipped_cycles_count` y evalúa `max_skipped_cycles`.
+7. `expireGraceCycleWorkflow`: cuando un ciclo `draft_open` supera `grace_expires_at`, marca el ciclo `skipped`, elimina el Draft Order pendiente, incrementa `skipped_cycles_count` y avanza `next_billing_at` (o mueve a `on_hold` si alcanzó `max_skipped_cycles`).
+8. `handleBillingFailureWorkflow`: registra reintento según `retry_intervals_hours` (`subscription → on_hold`, crea `SubscriptionPaymentRetry`) o marca fallo permanente (`subscription → failed`, `cycle → failed`, emite `subscription.payment_failed_permanently`).
 
 ---
 
@@ -170,7 +171,8 @@ Registra intentos dunning para `auto_charge`: `attempt_number`, `status` (`pendi
 |---|---|---|---|
 | `validateSubscriptionItems` | `createSubscriptionsWorkflow`, `updateSubscriptionWorkflow` | `{ items, plan, plans, plans_by_id, customer_id, region_id, metadata }` | Validar ítems personalizados (ej. selección de hijos en `netme-bundle`) o reglas de negocio del host. Lanzar `MedusaError` para rechazar. |
 | `expandSubscriptionDraftItems` | `generateSubscriptionDraftWorkflow` | `{ items, subscription, plan, currency_code, pricing_context }` | Transformar ítems (`item_type !== "standard"`) en líneas de Draft Order (`ExpandedDraftOrderItem[]`). Si se devuelve array vacío lanza error; retornar `undefined`/`void` usa expansión estándar. |
-| `afterSubscriptionDraftCreated` | `generateSubscriptionDraftWorkflow` | `{ subscription, cycle, draft_order }` | Enlazar el Draft Order recién creado con módulos externos (ej. `mlm_agent_draft_order` en `netme-pos`) o notificaciones. |
+| `afterSubscriptionDraftCreated` | `generateSubscriptionDraftWorkflow` | `{ subscription, cycle, draft_order }` | Enlazar el Draft Order recién creado con módulos externos (ej. link de atribución en POS) o notificaciones. |
+| `beforeSubscriptionDraftConvert` | `generateSubscriptionDraftWorkflow` (rama `auto_charge`), `convertSubscriptionDraftWorkflow` | `{ subscription, cycle, draft_order }` | Validar reglas previas (stock, elegibilidad, etc.) antes de autorizar/capturar el pago y convertir el Draft Order en Order. Lanzar `MedusaError` aborta el cobro y la conversión. |
 | `resolveNextBillingDate` | `generateSubscriptionDraftWorkflow`, `handleDraftOrderConvertedWorkflow`, `handlePaymentCapturedWorkflow`, `handleCycleOrderCanceledWorkflow`, `expireGraceCycleWorkflow` | `{ subscription, plan, base_date }` | Calcular y retornar la próxima fecha (`Date` o ISO string) cuando `plan.billing_anchor_mode === "custom_hook"`. |
 
 > [!TIP]

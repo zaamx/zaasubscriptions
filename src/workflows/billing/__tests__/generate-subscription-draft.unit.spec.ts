@@ -128,7 +128,7 @@ jest.mock("@medusajs/medusa/core-flows", () => {
     }),
   })
 
-  const convertDraftOrderWorkflowMock = (_container?: any) => ({
+  const convertDraftOrderWorkflowMock: any = (_container?: any) => ({
     run: jest.fn(async ({ input }: { input: { id: string } }) => {
       mockOrderStore.convertDraftOrderCalls.push(input.id)
       if (mockOrderStore.failConvertDraftOrder) {
@@ -161,6 +161,25 @@ jest.mock("@medusajs/medusa/core-flows", () => {
       return void 0
     }),
   })
+  convertDraftOrderWorkflowMock.runAsStep = ({ input }: { input: any }) => {
+    const {
+      createStep: realCreateStep,
+      StepResponse: RealStepResponse,
+    } = jest.requireActual("@medusajs/framework/workflows-sdk")
+    const step = realCreateStep(
+      "convert-draft-order-as-step",
+      async (stepInput: { id: string }) => {
+        const res = await convertDraftOrderWorkflowMock().run({
+          input: stepInput,
+        })
+        return new RealStepResponse(res.result, res.transaction)
+      },
+      async (transaction: any) => {
+        await convertDraftOrderWorkflowMock().cancel({ transaction })
+      }
+    )
+    return step(input)
+  }
 
   return {
     ...actual,
@@ -170,8 +189,31 @@ jest.mock("@medusajs/medusa/core-flows", () => {
   }
 })
 
+import * as workflowsBarrel from "../../index"
+import { convertSubscriptionDraftWorkflow } from "../convert-subscription-draft"
 import { generateSubscriptionDraftWorkflow } from "../generate-subscription-draft"
 import { handleBillingFailureWorkflow } from "../handle-billing-failure"
+
+let generateBeforeConvertHookImpl: ((payload: any) => Promise<any>) | null = null
+let convertBeforeConvertHookImpl: ((payload: any) => Promise<any>) | null = null
+
+generateSubscriptionDraftWorkflow.hooks.beforeSubscriptionDraftConvert(
+  async (payload) => {
+    if (generateBeforeConvertHookImpl) {
+      return await generateBeforeConvertHookImpl(payload)
+    }
+    return new StepResponse(undefined)
+  }
+)
+
+convertSubscriptionDraftWorkflow.hooks.beforeSubscriptionDraftConvert(
+  async (payload) => {
+    if (convertBeforeConvertHookImpl) {
+      return await convertBeforeConvertHookImpl(payload)
+    }
+    return new StepResponse(undefined)
+  }
+)
 
 type MockHarnessOptions = {
   pluginOptions?: Record<string, unknown>
@@ -405,6 +447,12 @@ function createBillingHarness(opts: MockHarnessOptions = {}) {
           if (
             filters.cycle_key !== undefined &&
             c.cycle_key !== filters.cycle_key
+          ) {
+            return false
+          }
+          if (
+            filters.draft_order_id !== undefined &&
+            c.draft_order_id !== filters.draft_order_id
           ) {
             return false
           }
@@ -856,11 +904,8 @@ function makeSubItem(overrides: Record<string, any> = {}) {
 
 describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () => {
   afterEach(() => {
-    // Reset optional workflow hooks if registered by a test
-    const workflow = generateSubscriptionDraftWorkflow as any
-    if (workflow?.hooks) {
-      // No-op reset: tests needing isolation use distinct behavior or restore default noop
-    }
+    generateBeforeConvertHookImpl = null
+    convertBeforeConvertHookImpl = null
   })
 
   describe("Idempotency & Race Conditions (Review Focus #2)", () => {
@@ -1542,6 +1587,41 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
       expect(state.subscriptions[0].next_billing_at).toBeNull()
     })
 
+    it("does not call calculateNextBillingDate or throw for custom_hook plans when duration_cycles is reached on final cycle", async () => {
+      const { container, state } = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [
+          makePlan({
+            billing_anchor_mode: BillingAnchorMode.CUSTOM_HOOK,
+            duration_cycles: 2,
+            default_billing_mode: BillingMode.AUTO_CHARGE,
+          }),
+        ],
+        subscriptions: [
+          makeSubscription({
+            completed_cycles: 1,
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_card_visa",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const { result } = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(result.cycle.cycle_number).toBe(2)
+      expect(result.cycle.status).toBe(CycleStatus.PAID)
+      expect(state.subscriptions[0].completed_cycles).toBe(2)
+      expect(state.subscriptions[0].status).toBe(SubscriptionStatus.EXPIRED)
+      expect(state.subscriptions[0].next_billing_at).toBeNull()
+    })
+
     it("retries a FAILED cycle that already has a draft_order_id using per-attempt idempotency_key and still deduplicates concurrent calls", async () => {
       const failedCycle = {
         id: "cycle_failed_1",
@@ -2022,6 +2102,221 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
       expect(duplicate.result.already_existed).toBe(true)
       expect(afterCreatedCalls).toHaveLength(1)
       expect(resolveDateCalls).toHaveLength(1)
+    })
+
+    it("fires beforeSubscriptionDraftConvert before charging/converting in auto_charge and blocks with zero payment calls when hook throws", async () => {
+      const callOrder: string[] = []
+      const hookPayloads: any[] = []
+
+      generateBeforeConvertHookImpl = async (payload) => {
+        callOrder.push("beforeSubscriptionDraftConvert")
+        hookPayloads.push(payload)
+        return new StepResponse(undefined)
+      }
+
+      const okHarness = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_card_visa",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const origCreateSession = okHarness.paymentModuleService.createPaymentSession
+      okHarness.paymentModuleService.createPaymentSession = jest.fn(
+        async (pcId: string, data: any) => {
+          callOrder.push("createPaymentSession")
+          return origCreateSession(pcId, data)
+        }
+      )
+      const origAuthorize =
+        okHarness.paymentModuleService.authorizePaymentSession
+      okHarness.paymentModuleService.authorizePaymentSession = jest.fn(
+        async (id: string, ctx: any) => {
+          callOrder.push("authorizePaymentSession")
+          return origAuthorize(id, ctx)
+        }
+      )
+
+      const okRun = await generateSubscriptionDraftWorkflow(
+        okHarness.container
+      ).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(okRun.result.cycle.status).toBe(CycleStatus.PAID)
+      expect(hookPayloads).toHaveLength(1)
+      expect(hookPayloads[0]).toMatchObject({
+        subscription: expect.objectContaining({ id: "sub_1" }),
+        cycle: expect.objectContaining({ id: okRun.result.cycle.id }),
+        draft_order: expect.objectContaining({
+          id: okRun.result.draft_order.id,
+        }),
+      })
+      expect(callOrder).toEqual([
+        "beforeSubscriptionDraftConvert",
+        "createPaymentSession",
+        "authorizePaymentSession",
+      ])
+
+      // Now block conversion in beforeSubscriptionDraftConvert -> zero payment calls and full rollback
+      generateBeforeConvertHookImpl = async () => {
+        throw new MedusaError(
+          MedusaError.Types.NOT_ALLOWED,
+          "Insufficient stock for auto-charge conversion"
+        )
+      }
+
+      const blockedHarness = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_card_visa",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      await expect(
+        generateSubscriptionDraftWorkflow(blockedHarness.container).run({
+          input: {
+            subscription_id: "sub_1",
+            trigger: "scheduled",
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+        message: expect.stringContaining("Insufficient stock"),
+      })
+
+      expect(
+        blockedHarness.paymentModuleService.listPaymentMethods
+      ).not.toHaveBeenCalled()
+      expect(
+        blockedHarness.paymentModuleService.createPaymentSession
+      ).not.toHaveBeenCalled()
+      expect(
+        blockedHarness.paymentModuleService.authorizePaymentSession
+      ).not.toHaveBeenCalled()
+      expect(
+        blockedHarness.paymentModuleService.capturePayment
+      ).not.toHaveBeenCalled()
+      expect(mockOrderStore.convertDraftOrderCalls).toHaveLength(0)
+      expect(mockOrderStore.orders).toHaveLength(0)
+      expect(blockedHarness.state.cycles).toHaveLength(0)
+      expect(blockedHarness.state.paymentCollections).toHaveLength(0)
+      expect(blockedHarness.state.links).toHaveLength(0)
+    })
+
+    it("convertSubscriptionDraftWorkflow is exported and fires beforeSubscriptionDraftConvert before convertDraftOrderWorkflow", async () => {
+      expect(typeof workflowsBarrel.convertSubscriptionDraftWorkflow).toBe(
+        "function"
+      )
+
+      const events: string[] = []
+      const hookPayloads: any[] = []
+      convertBeforeConvertHookImpl = async (payload) => {
+        events.push("beforeSubscriptionDraftConvert")
+        expect(mockOrderStore.convertDraftOrderCalls).toHaveLength(0)
+        hookPayloads.push(payload)
+        return new StepResponse(undefined)
+      }
+
+      const { container } = createBillingHarness({
+        plans: [makePlan()],
+        subscriptions: [
+          makeSubscription({
+            status: SubscriptionStatus.PENDING_PAYMENT,
+          }),
+        ],
+        items: [makeSubItem()],
+        cycles: [
+          {
+            id: "cycle_manual_1",
+            subscription_id: "sub_1",
+            cycle_number: 1,
+            cycle_key: "sub_1:c1:2026-05-01",
+            status: CycleStatus.DRAFT_OPEN,
+            draft_order_id: "order_manual_1",
+            scheduled_for: new Date("2026-05-01T10:00:00.000Z"),
+            grace_expires_at: new Date("2026-05-08T10:00:00.000Z"),
+            converted_at: null,
+            paid_at: null,
+            metadata: null,
+            deleted_at: null,
+          },
+        ],
+      })
+
+      mockOrderStore.orders.push({
+        id: "order_manual_1",
+        status: OrderStatus.DRAFT,
+        is_draft_order: true,
+        region_id: "reg_1",
+        customer_id: "cust_1",
+        sales_channel_id: "sc_1",
+        currency_code: "usd",
+        total: 100,
+        subtotal: 100,
+        tax_total: 0,
+        discount_total: 0,
+        shipping_total: 0,
+        items: [{ id: "oli_1", variant_id: "var_1", quantity: 1, unit_price: 100 }],
+        shipping_methods: [],
+        metadata: { is_subscription: "true" },
+      })
+
+      const res = await convertSubscriptionDraftWorkflow(container).run({
+        input: { draft_order_id: "order_manual_1" },
+      })
+
+      expect(hookPayloads).toHaveLength(1)
+      expect(hookPayloads[0]).toMatchObject({
+        subscription: expect.objectContaining({ id: "sub_1" }),
+        cycle: expect.objectContaining({ id: "cycle_manual_1" }),
+        draft_order: expect.objectContaining({ id: "order_manual_1" }),
+      })
+      expect(events).toEqual(["beforeSubscriptionDraftConvert"])
+      expect(mockOrderStore.convertDraftOrderCalls).toEqual(["order_manual_1"])
+      expect(res.result.order.status).toBe(OrderStatus.PENDING)
+      expect(res.result.order.is_draft_order).toBe(false)
+
+      // Blocking in hook prevents convertDraftOrderWorkflow from running
+      mockOrderStore.convertDraftOrderCalls = []
+      mockOrderStore.orders[0].status = OrderStatus.DRAFT
+      mockOrderStore.orders[0].is_draft_order = true
+      convertBeforeConvertHookImpl = async () => {
+        throw new MedusaError(
+          MedusaError.Types.NOT_ALLOWED,
+          "Draft conversion blocked by host rule"
+        )
+      }
+
+      await expect(
+        convertSubscriptionDraftWorkflow(container).run({
+          input: { cycle_id: "cycle_manual_1" },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+        message: expect.stringContaining("Draft conversion blocked"),
+      })
+
+      expect(mockOrderStore.convertDraftOrderCalls).toHaveLength(0)
+      expect(mockOrderStore.orders[0].status).toBe(OrderStatus.DRAFT)
+      expect(mockOrderStore.orders[0].is_draft_order).toBe(true)
     })
   })
 })

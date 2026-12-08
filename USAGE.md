@@ -49,8 +49,8 @@ export default defineConfig({
 | `default_billing_mode` | `"draft_manual"` | Modo por defecto (`"draft_manual"` \| `"auto_charge"`) |
 | `default_grace_days` | `7` | Días de gracia si un plan no especifica valor distinto |
 | `max_customer_suspensions` | `3` | Máximo de pausas (`pause`) permitidas al cliente (los admins no tienen límite) |
-| `billing_cron` | `"0 1 * * *"` | Expresión cron configurada para facturación diaria |
-| `expiration_cron` | `"30 1 * * *"` | Expresión cron configurada para expiraciones y gracia |
+| `billing_cron` | `"0 1 * * *"` | Opción informativa/de referencia; Medusa registra el `config.schedule` estático del job (`"0 1 * * *"`) al arrancar |
+| `expiration_cron` | `"30 1 * * *"` | Opción informativa/de referencia; Medusa registra el `config.schedule` estático del job (`"30 1 * * *"`) al arrancar |
 | `retry_intervals_hours` | `[12, 12, 24, 48, 72]` | Intervalos dunning en horas antes de marcar `failed` |
 
 ---
@@ -204,7 +204,7 @@ curl -X POST 'http://localhost:9000/store/customers/me/subscriptions' \
 
 1. Al generarse un ciclo en modo `draft_manual`, se crea un **Draft Order** (`is_draft_order: true`, `status: "draft"`) con su `PaymentCollection` asociada y `metadata.is_subscription = "true"`.
 2. El borrador aparece automáticamente en `GET /admin/draft-orders` (y en el POS self-service si `@zaamx/netme-pos` registra el hook `afterSubscriptionDraftCreated`).
-3. Cuando el operador cobra en caja o storefront y ejecuta `POST /admin/draft-orders/:id/convert-to-order`:
+3. Cuando el operador cobra en caja o storefront y ejecuta `POST /admin/draft-orders/:id/convert-to-order` (o `convertSubscriptionDraftWorkflow` para ejecutar también el hook `beforeSubscriptionDraftConvert`):
    - El subscriber de `order.placed` (`draft-order-converted`) inspecciona los pagos:
      - Si el pago está **autorizado** (por ejemplo, tras `mark-as-paid` / `authorizePaymentCollectionWorkflow`), marca el ciclo como `payment_authorized`, devuelve la suscripción a `active`, incrementa `completed_cycles` y avanza `next_billing_at` para evitar regenerar un segundo borrador.
      - Si el pago ya está **capturado**, marca el ciclo como `paid` y completa los mismos contadores.
@@ -221,6 +221,7 @@ import {
   createSubscriptionsWorkflow,
   updateSubscriptionWorkflow,
   generateSubscriptionDraftWorkflow,
+  convertSubscriptionDraftWorkflow,
   handleDraftOrderConvertedWorkflow,
   handlePaymentCapturedWorkflow,
   handleCycleOrderCanceledWorkflow,
@@ -240,12 +241,19 @@ generateSubscriptionDraftWorkflow.hooks.expandSubscriptionDraftItems(async (payl
   // retornar array de líneas si hay ítems especiales, o undefined para flujo estándar
 })
 
-// 3. Vincular Draft Orders creados a módulos externos (ej. netme-pos mlm_agent_draft_order)
+// 3. Vincular Draft Orders creados a módulos externos (ej. link de atribución en POS)
 generateSubscriptionDraftWorkflow.hooks.afterSubscriptionDraftCreated(async ({ subscription, cycle, draft_order }, { container }) => {
   // crear remote link o notificación
 })
 
-// 4. Resolver calendario custom (cuando plan.billing_anchor_mode === "custom_hook")
+// 4. Validar reglas antes de cobrar y/o convertir el Draft Order en Order
+const validateBeforeConvert = async ({ subscription, cycle, draft_order }, { container }) => {
+  // lanzar MedusaError para bloquear cobro automático o conversión manual
+}
+generateSubscriptionDraftWorkflow.hooks.beforeSubscriptionDraftConvert(validateBeforeConvert)
+convertSubscriptionDraftWorkflow.hooks.beforeSubscriptionDraftConvert(validateBeforeConvert)
+
+// 5. Resolver calendario custom (cuando plan.billing_anchor_mode === "custom_hook")
 const resolveCustomDate = async ({ subscription, plan, base_date }, { container }) => {
   return nextDateUtc
 }

@@ -521,7 +521,8 @@ export function inspectOrderPaymentState(
     if (
       capturedPayment &&
       pc.status !== PaymentCollectionStatus.PARTIALLY_CAPTURED &&
-      pc.status !== PaymentCollectionStatus.AUTHORIZED
+      pc.status !== PaymentCollectionStatus.AUTHORIZED &&
+      pc.status !== "requires_action"
     ) {
       return {
         outcome: "captured",
@@ -552,7 +553,8 @@ export function inspectOrderPaymentState(
       payments.length > 0 &&
       pc.status !== PaymentCollectionStatus.NOT_PAID &&
       pc.status !== PaymentCollectionStatus.AWAITING &&
-      pc.status !== PaymentCollectionStatus.FAILED
+      pc.status !== PaymentCollectionStatus.FAILED &&
+      pc.status !== "requires_action"
     ) {
       return {
         outcome: "authorized",

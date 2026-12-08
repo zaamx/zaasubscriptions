@@ -15,6 +15,7 @@ import {
 import { SUBSCRIPTION_MODULE } from "../../modules/subscription"
 import {
   type AfterSubscriptionDraftCreatedHookInput,
+  type BeforeSubscriptionDraftConvertHookInput,
   BillingAnchorMode,
   BillingMode,
   type ExpandSubscriptionDraftItemsHookInput,
@@ -221,20 +222,51 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
       }
     })
 
-    const chargeResult = when(
+    const autoChargeBox = when(
       "draft-auto-charge",
       { acquired },
       ({ acquired }) =>
         !acquired.already_existed &&
         acquired.effective_billing_mode === BillingMode.AUTO_CHARGE
     ).then(() => {
-      const paymentMethod = resolveCustomerPaymentMethodStep({
-        customer_id: acquired.subscription.customer_id,
-        payment_provider_id: acquired.subscription.payment_provider_id,
-        payment_method_id: acquired.subscription.payment_method_id,
-      })
+      const beforeConvertInput = transform(
+        { acquired, draftResult, paymentCollections, afterDraftHookBox },
+        ({
+          acquired,
+          draftResult,
+        }): BeforeSubscriptionDraftConvertHookInput => ({
+          subscription: acquired.subscription,
+          cycle: acquired.cycle,
+          draft_order: draftResult!.draft_order,
+        })
+      )
+      const beforeSubscriptionDraftConvert = createHook<
+        "beforeSubscriptionDraftConvert",
+        BeforeSubscriptionDraftConvertHookInput,
+        unknown
+      >("beforeSubscriptionDraftConvert", beforeConvertInput)
+
+      const paymentMethodInput = transform(
+        {
+          acquired,
+          beforeConvertResult: beforeSubscriptionDraftConvert.getResult(),
+        },
+        ({ acquired }) => ({
+          customer_id: acquired.subscription.customer_id,
+          payment_provider_id: acquired.subscription.payment_provider_id,
+          payment_method_id: acquired.subscription.payment_method_id,
+        })
+      )
+      const paymentMethod = resolveCustomerPaymentMethodStep(paymentMethodInput)
+
       const chargeInput = transform(
-        { acquired, draftResult, paymentCollections, paymentMethod },
+        {
+          acquired,
+          draftResult,
+          paymentCollections,
+          paymentMethod,
+          beforeConvertResult: beforeSubscriptionDraftConvert.getResult(),
+        },
         ({ acquired, draftResult, paymentCollections, paymentMethod }) => {
           const cycleMeta = acquired.cycle.metadata as Record<
             string,
@@ -259,7 +291,10 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
           }
         }
       )
-      return chargeAndConvertDraftStep(chargeInput)
+      return {
+        result: chargeAndConvertDraftStep(chargeInput),
+        hooks: [beforeSubscriptionDraftConvert] as const,
+      }
     })
 
     const finalized = when(
@@ -268,17 +303,18 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
       ({ acquired }) => !acquired.already_existed
     ).then(() => {
       const finalizeInput = transform(
-        { acquired, draftResult, chargeResult, resolveDateHookBox },
-        ({ acquired, draftResult, chargeResult, resolveDateHookBox }) => ({
+        { acquired, draftResult, autoChargeBox, resolveDateHookBox },
+        ({ acquired, draftResult, autoChargeBox, resolveDateHookBox }) => ({
           subscription: acquired.subscription,
           plan: acquired.plan,
           cycle: acquired.cycle,
-          draft_order: chargeResult?.order ?? draftResult!.draft_order,
+          draft_order:
+            autoChargeBox?.result?.order ?? draftResult!.draft_order,
           billing_mode: acquired.effective_billing_mode,
           plugin_options: acquired.plugin_options,
           custom_next_billing_date:
             (resolveDateHookBox?.result as Date | string | undefined) ?? null,
-          paid_at: chargeResult?.captured_at ?? null,
+          paid_at: autoChargeBox?.result?.captured_at ?? null,
         })
       )
       return finalizeCycleStateStep(finalizeInput)
@@ -312,12 +348,12 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
         acquired.effective_billing_mode === BillingMode.AUTO_CHARGE
     ).then(() => {
       const paidEventData = transform(
-        { finalized, chargeResult },
-        ({ finalized, chargeResult }) => ({
+        { finalized, autoChargeBox },
+        ({ finalized, autoChargeBox }) => ({
           subscription_id: finalized!.subscription.id,
           cycle_id: finalized!.cycle.id,
           order_id: finalized!.draft_order.id,
-          payment_id: chargeResult?.payment_id ?? null,
+          payment_id: autoChargeBox?.result?.payment_id ?? null,
         })
       )
       emitEventStep({
@@ -349,6 +385,7 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
         expandHookBox.hooks[0],
         afterDraftHookBox.hooks[0],
         resolveDateHookBox.hooks[0],
+        autoChargeBox.hooks[0],
       ] as const,
     })
   }

@@ -129,7 +129,7 @@ jest.mock("@medusajs/medusa/core-flows", () => {
     }),
   })
 
-  const convertDraftOrderWorkflowMock = (_container?: any) => ({
+  const convertDraftOrderWorkflowMock: any = (_container?: any) => ({
     run: jest.fn(async ({ input }: { input: { id: string } }) => {
       const order = mockOrderStore.orders.find((o) => o.id === input.id)
       if (!order) {
@@ -158,6 +158,25 @@ jest.mock("@medusajs/medusa/core-flows", () => {
       return void 0
     }),
   })
+  convertDraftOrderWorkflowMock.runAsStep = ({ input }: { input: any }) => {
+    const {
+      createStep: realCreateStep,
+      StepResponse: RealStepResponse,
+    } = jest.requireActual("@medusajs/framework/workflows-sdk")
+    const step = realCreateStep(
+      "convert-draft-order-as-step",
+      async (stepInput: { id: string }) => {
+        const res = await convertDraftOrderWorkflowMock().run({
+          input: stepInput,
+        })
+        return new RealStepResponse(res.result, res.transaction)
+      },
+      async (transaction: any) => {
+        await convertDraftOrderWorkflowMock().cancel({ transaction })
+      }
+    )
+    return step(input)
+  }
 
   return {
     ...actual,

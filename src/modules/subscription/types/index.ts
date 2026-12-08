@@ -169,6 +169,12 @@ export type AfterSubscriptionDraftCreatedHookInput = {
   draft_order: Record<string, any>
 }
 
+export type BeforeSubscriptionDraftConvertHookInput = {
+  subscription: SubscriptionDTO
+  cycle: SubscriptionCycleDTO
+  draft_order: Record<string, any>
+}
+
 export type ResolveNextBillingDateHookInput = {
   subscription: SubscriptionDTO
   plan: SubscriptionPlanDTO

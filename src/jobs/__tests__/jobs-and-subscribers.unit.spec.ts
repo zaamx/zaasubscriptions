@@ -130,7 +130,7 @@ jest.mock("@medusajs/medusa/core-flows", () => {
     }),
   })
 
-  const convertDraftOrderWorkflowMock = (_container?: any) => ({
+  const convertDraftOrderWorkflowMock: any = (_container?: any) => ({
     run: jest.fn(async ({ input }: { input: { id: string } }) => {
       mockOrderStore.convertDraftOrderCalls.push(input.id)
       const order = mockOrderStore.orders.find((o) => o.id === input.id)
@@ -160,6 +160,25 @@ jest.mock("@medusajs/medusa/core-flows", () => {
       return void 0
     }),
   })
+  convertDraftOrderWorkflowMock.runAsStep = ({ input }: { input: any }) => {
+    const {
+      createStep: realCreateStep,
+      StepResponse: RealStepResponse,
+    } = jest.requireActual("@medusajs/framework/workflows-sdk")
+    const step = realCreateStep(
+      "convert-draft-order-as-step",
+      async (stepInput: { id: string }) => {
+        const res = await convertDraftOrderWorkflowMock().run({
+          input: stepInput,
+        })
+        return new RealStepResponse(res.result, res.transaction)
+      },
+      async (transaction: any) => {
+        await convertDraftOrderWorkflowMock().cancel({ transaction })
+      }
+    )
+    return step(input)
+  }
 
   return {
     ...actual,
@@ -170,6 +189,7 @@ jest.mock("@medusajs/medusa/core-flows", () => {
 })
 
 import * as workflowsBarrel from "../../workflows"
+import { inspectOrderPaymentState } from "../../workflows/billing/steps/cycle-lifecycle-helpers"
 import processDueSubscriptionsJob, {
   config as dueJobConfig,
   runProcessDueSubscriptions,
@@ -2196,6 +2216,61 @@ describe("Scheduled jobs & event subscribers (Task 8)", () => {
         SubscriptionStatus.PENDING_PAYMENT
       )
       expect(harness.state.subscriptions[1].status).toBe(
+        SubscriptionStatus.PENDING_PAYMENT
+      )
+      expect(harness.state.emittedEvents).toHaveLength(0)
+    })
+
+    it("does not treat a payment collection with status requires_action (unconfirmed 3DS) as authorized", async () => {
+      const order3ds = makeOrder({
+        id: "order_3ds_pending",
+        status: OrderStatus.PENDING,
+        is_draft_order: false,
+        total: 100,
+        payment_collections: [
+          {
+            id: "pc_3ds_1",
+            status: "requires_action",
+            payments: [{ id: "pay_3ds_1", captured_at: null }],
+          },
+        ],
+      })
+
+      expect(inspectOrderPaymentState(order3ds)).toEqual({
+        outcome: "unpaid",
+        payment_id: null,
+        captured_at: null,
+      })
+
+      const harness = createJobHarness({
+        subscriptions: [
+          makeSubscription({
+            id: "sub_3ds_1",
+            status: SubscriptionStatus.PENDING_PAYMENT,
+          }),
+        ],
+        cycles: [
+          makeCycle({
+            id: "cycle_3ds_1",
+            subscription_id: "sub_3ds_1",
+            cycle_key: "sub_3ds_1:c1:2026-05-01",
+            status: CycleStatus.DRAFT_OPEN,
+            draft_order_id: "order_3ds_pending",
+          }),
+        ],
+        orders: [order3ds],
+      })
+
+      await draftOrderConvertedHandler({
+        event: {
+          name: OrderWorkflowEvents.PLACED,
+          data: { id: "order_3ds_pending" },
+        },
+        container: harness.container,
+      } as any)
+
+      expect(harness.state.cycles[0].status).toBe(CycleStatus.DRAFT_OPEN)
+      expect(harness.state.subscriptions[0].status).toBe(
         SubscriptionStatus.PENDING_PAYMENT
       )
       expect(harness.state.emittedEvents).toHaveLength(0)

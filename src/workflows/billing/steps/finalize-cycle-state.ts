@@ -126,20 +126,24 @@ export const finalizeCycleStateStep = createStep(
     if (billing_mode === BillingMode.AUTO_CHARGE) {
       const paidAt = toValidDateOrUndefined(input.paid_at) ?? now
       const nextCompletedCycles = (subscription.completed_cycles ?? 0) + 1
-      const baseDate = new Date(cycle.scheduled_for)
-
-      const computedNextBilling = calculateNextBillingDate({
-        baseDate,
-        plan: toPlanScheduleSpec(plan, plugin_options.default_timezone),
-        customResolver: customNextDate ? () => customNextDate : undefined,
-      })
-
       const reachedDuration =
         typeof plan.duration_cycles === "number" &&
         nextCompletedCycles >= plan.duration_cycles
-      const pastEndAt = subscription.end_at
-        ? computedNextBilling.getTime() > new Date(subscription.end_at).getTime()
-        : false
+
+      let computedNextBilling: Date | null = null
+      let pastEndAt = false
+      if (!reachedDuration) {
+        const baseDate = new Date(cycle.scheduled_for)
+        computedNextBilling = calculateNextBillingDate({
+          baseDate,
+          plan: toPlanScheduleSpec(plan, plugin_options.default_timezone),
+          customResolver: customNextDate ? () => customNextDate : undefined,
+        })
+        pastEndAt = subscription.end_at
+          ? computedNextBilling.getTime() >
+            new Date(subscription.end_at).getTime()
+          : false
+      }
 
       const nextStatus =
         reachedDuration || pastEndAt

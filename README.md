@@ -11,7 +11,7 @@ Plugin de suscripciones recurrentes **100% agnóstico al negocio** para **Medusa
 - **Inicio `immediate` o `scheduled`:** Genera el primer Draft Order al momento del alta (`immediate`) o programa la primera facturación para fecha futura (`scheduled`).
 - **Draft-First limpio y precios en servidor:** Cada ciclo crea un Draft Order nuevo con precios resueltos en el servidor (`QueryContext` + `pricing_mode`: `catalog`, `catalog_discount` o `fixed_override`), sin clonar órdenes previas ni arrastrar cupones o ajustes manuales. Los endpoints Store rechazan `unit_price` y `override_unit_price`.
 - **Facturación dual y Staging Lock:** Soporta `draft_manual` (para cobro en Admin/POS/Self-Service) y `auto_charge` (off-session con reintentos dunning configurables). Incluye **Staging Lock** (`auto_billing_enabled: false` por defecto) para impedir cobros automáticos accidentales en clones de staging/local.
-- **Extensible vía Workflow Hooks y Eventos:** Hooks tipados exportados en `@zaamx/medusa-subscriptions/workflows` para paquetes (`netme-bundle`), POS (`netme-pos`) o reglas de negocio del proyecto host.
+- **Extensible vía Workflow Hooks y Eventos:** 5 hooks tipados exportados en `@zaamx/medusa-subscriptions/workflows` (`validateSubscriptionItems`, `expandSubscriptionDraftItems`, `afterSubscriptionDraftCreated`, `beforeSubscriptionDraftConvert` y `resolveNextBillingDate`) para paquetes (`netme-bundle`), POS (`netme-pos`) o reglas de negocio del proyecto host.
 - **Medusa Admin UI:** Widget en detalle de producto (`ProductSubscriptionWidget`), catálogo CRUD de planes (`/app/subscriptions/plans`), listado y detalle de suscripciones (`/app/subscriptions`, `/app/subscriptions/:id`).
 - **Migración v1 → v2 sin pérdida de datos:** Migración aditiva (`Migration20261208000001`) + workflow idempotente `migrate-legacy` para convertir suscripciones v1 y sus paquetes legados.
 
@@ -101,6 +101,14 @@ npx medusa db:migrate
 npx medusa plugin:build
 npm publish --access public
 ```
+
+## Workflow Hooks expuestos (`@zaamx/medusa-subscriptions/workflows`)
+
+1. `validateSubscriptionItems` (`createSubscriptionsWorkflow`, `updateSubscriptionWorkflow`) — valida ítems personalizados o reglas de negocio al crear/actualizar suscripciones.
+2. `expandSubscriptionDraftItems` (`generateSubscriptionDraftWorkflow`) — expande ítems especiales en líneas del Draft Order antes de resolver precios.
+3. `afterSubscriptionDraftCreated` (`generateSubscriptionDraftWorkflow`) — ejecuta acciones post-creación sobre el Draft Order recién generado (ej. links de atribución o notificaciones).
+4. `beforeSubscriptionDraftConvert` (`generateSubscriptionDraftWorkflow` en modo `auto_charge` antes de autorizar/capturar pago y convertir, y `convertSubscriptionDraftWorkflow` antes de `convertDraftOrderWorkflow`) — bloquea la conversión lanzando `MedusaError` si alguna regla de stock o negocio no se cumple.
+5. `resolveNextBillingDate` (`generateSubscriptionDraftWorkflow`, `handleDraftOrderConvertedWorkflow`, `handlePaymentCapturedWorkflow`, `handleCycleOrderCanceledWorkflow`, `expireGraceCycleWorkflow`) — calcula la siguiente fecha de cobro cuando `billing_anchor_mode === "custom_hook"`.
 
 ## Documentación
 
