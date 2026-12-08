@@ -1628,6 +1628,96 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
       expect(dupRun.result.draft_order.id).toBe(retryRun.result.draft_order.id)
       expect(paymentModuleService.createPaymentSession).toHaveBeenCalledTimes(1)
     })
+
+    it("preserves monotonic retry_attempt across failed retry compensation so retry #2 uses -attempt-2", async () => {
+      const failedCycle = {
+        id: "cycle_failed_mono",
+        subscription_id: "sub_1",
+        cycle_number: 1,
+        cycle_key: "sub_1:c1:2026-05-01",
+        status: CycleStatus.FAILED,
+        draft_order_id: null,
+        scheduled_for: new Date("2026-05-01T10:00:00.000Z"),
+        grace_expires_at: null,
+        converted_at: null,
+        paid_at: null,
+        metadata: { trigger: "scheduled", retry_attempt: 0 },
+        deleted_at: null,
+      }
+
+      const { container, state, paymentModuleService } = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        subscriptions: [
+          makeSubscription({
+            status: SubscriptionStatus.ON_HOLD,
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_card_visa",
+          }),
+        ],
+        items: [makeSubItem()],
+        cycles: [failedCycle],
+      })
+
+      const origAuth = paymentModuleService.authorizePaymentSession
+      paymentModuleService.authorizePaymentSession = jest
+        .fn()
+        .mockRejectedValueOnce(new Error("card_declined on retry 1"))
+        .mockImplementationOnce(origAuth)
+
+      // Retry #1 uses attempt-1 and fails in authorizePaymentSession -> triggers compensation
+      await expect(
+        generateSubscriptionDraftWorkflow(container).run({
+          input: {
+            subscription_id: "sub_1",
+            trigger: "retry",
+            force_cycle_key: "sub_1:c1:2026-05-01",
+          },
+        })
+      ).rejects.toMatchObject({
+        message: expect.stringContaining("card_declined on retry 1"),
+      })
+
+      expect(state.cycles[0].status).toBe(CycleStatus.FAILED)
+      expect(state.cycles[0].metadata).toMatchObject({ retry_attempt: 1 })
+      expect(paymentModuleService.createPaymentSession).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            idempotency_key: "cycle_failed_mono-attempt-1",
+          }),
+          context: expect.objectContaining({
+            idempotency_key: "cycle_failed_mono-attempt-1",
+          }),
+        })
+      )
+
+      // Retry #2 must advance monotonically to attempt-2
+      const retry2 = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "retry",
+          force_cycle_key: "sub_1:c1:2026-05-01",
+        },
+      })
+
+      expect(retry2.result.already_existed).toBe(false)
+      expect(retry2.result.cycle.status).toBe(CycleStatus.PAID)
+      expect(paymentModuleService.createPaymentSession).toHaveBeenNthCalledWith(
+        2,
+        expect.any(String),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            idempotency_key: "cycle_failed_mono-attempt-2",
+          }),
+          context: expect.objectContaining({
+            idempotency_key: "cycle_failed_mono-attempt-2",
+          }),
+        })
+      )
+    })
   })
 
   describe("handleBillingFailureWorkflow", () => {

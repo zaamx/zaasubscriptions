@@ -267,15 +267,18 @@ export const acquireSubscriptionCycleStep = createStep(
             ? previousMetadata.retry_attempt
             : 0
         const nextRetryAttempt = prevAttempt + 1
+        const restoredMetadata = {
+          ...(previousMetadata ?? {}),
+          retry_attempt: nextRetryAttempt,
+        }
 
         const resetRaw = await subscriptionModuleService.updateSubscriptionCycles({
           id: existing.id,
           status: CycleStatus.CREATING,
           draft_order_id: null,
           metadata: {
-            ...(previousMetadata ?? {}),
+            ...restoredMetadata,
             trigger: input.trigger,
-            retry_attempt: nextRetryAttempt,
           },
         })
         const resetCycle = (
@@ -298,7 +301,7 @@ export const acquireSubscriptionCycleStep = createStep(
               id: existing.id,
               status: CycleStatus.FAILED,
               draft_order_id: existing.draft_order_id ?? null,
-              metadata: previousMetadata,
+              metadata: restoredMetadata,
             },
           }
         )
