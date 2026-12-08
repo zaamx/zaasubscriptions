@@ -43,7 +43,14 @@ export type AcquireSubscriptionCycleOutput = {
 
 type CycleCompensationData =
   | { created_cycle_id: string }
-  | { restored_cycle: { id: string; status: CycleStatus } }
+  | {
+      restored_cycle: {
+        id: string
+        status: CycleStatus
+        draft_order_id: string | null
+        metadata: Record<string, unknown> | null
+      }
+    }
   | null
 
 const VALID_TRIGGERS = new Set<BillingTrigger>([
@@ -247,6 +254,56 @@ export const acquireSubscriptionCycleStep = createStep(
     const existing = existingList.find((c) => !c.deleted_at)
 
     if (existing) {
+      if (
+        existing.status === CycleStatus.FAILED &&
+        input.trigger === "retry"
+      ) {
+        const previousMetadata = existing.metadata
+          ? { ...existing.metadata }
+          : null
+        const prevAttempt =
+          typeof previousMetadata?.retry_attempt === "number" &&
+          Number.isFinite(previousMetadata.retry_attempt)
+            ? previousMetadata.retry_attempt
+            : 0
+        const nextRetryAttempt = prevAttempt + 1
+
+        const resetRaw = await subscriptionModuleService.updateSubscriptionCycles({
+          id: existing.id,
+          status: CycleStatus.CREATING,
+          draft_order_id: null,
+          metadata: {
+            ...(previousMetadata ?? {}),
+            trigger: input.trigger,
+            retry_attempt: nextRetryAttempt,
+          },
+        })
+        const resetCycle = (
+          Array.isArray(resetRaw) ? resetRaw[0] : resetRaw
+        ) as SubscriptionCycleDTO
+
+        return new StepResponse(
+          {
+            already_existed: false,
+            cycle: resetCycle,
+            subscription,
+            plan,
+            items,
+            effective_billing_mode: effectiveBillingMode,
+            plugin_options: pluginOptions,
+            existing_draft_order: null,
+          },
+          {
+            restored_cycle: {
+              id: existing.id,
+              status: CycleStatus.FAILED,
+              draft_order_id: existing.draft_order_id ?? null,
+              metadata: previousMetadata,
+            },
+          }
+        )
+      }
+
       if (existing.draft_order_id) {
         const existingOrder = await fetchOrderById(
           container,
@@ -304,33 +361,6 @@ export const acquireSubscriptionCycleStep = createStep(
         )
       }
 
-      if (
-        existing.status === CycleStatus.FAILED &&
-        input.trigger === "retry"
-      ) {
-        const resetRaw = await subscriptionModuleService.updateSubscriptionCycles({
-          id: existing.id,
-          status: CycleStatus.CREATING,
-        })
-        const resetCycle = (
-          Array.isArray(resetRaw) ? resetRaw[0] : resetRaw
-        ) as SubscriptionCycleDTO
-
-        return new StepResponse(
-          {
-            already_existed: false,
-            cycle: resetCycle,
-            subscription,
-            plan,
-            items,
-            effective_billing_mode: effectiveBillingMode,
-            plugin_options: pluginOptions,
-            existing_draft_order: null,
-          },
-          { restored_cycle: { id: existing.id, status: CycleStatus.FAILED } }
-        )
-      }
-
       throw new MedusaError(
         MedusaError.Types.CONFLICT,
         `Subscription cycle "${cycleKey}" already exists in status "${existing.status}"`
@@ -348,7 +378,7 @@ export const acquireSubscriptionCycleStep = createStep(
         grace_expires_at: null,
         converted_at: null,
         paid_at: null,
-        metadata: { trigger: input.trigger },
+        metadata: { trigger: input.trigger, retry_attempt: 0 },
       })
       const cycle = (
         Array.isArray(createdRaw) ? createdRaw[0] : createdRaw

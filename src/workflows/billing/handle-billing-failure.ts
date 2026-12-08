@@ -74,17 +74,36 @@ function toDateOrNull(value: Date | string | null | undefined): Date | null {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+function toTimestampMs(value: Date | string | null | undefined): number {
+  if (!value) {
+    return 0
+  }
+  const ms =
+    value instanceof Date ? value.getTime() : new Date(value).getTime()
+  return Number.isFinite(ms) ? ms : 0
+}
+
 function getEpisodeRetries(
-  retries: SubscriptionPaymentRetryDTO[]
+  retries: SubscriptionPaymentRetryDTO[],
+  cycleId?: string | null
 ): SubscriptionPaymentRetryDTO[] {
-  const sorted = [...retries].sort((a, b) => {
-    const attemptDiff = (a.attempt_number ?? 0) - (b.attempt_number ?? 0)
-    if (attemptDiff !== 0) {
-      return attemptDiff
+  const scoped = cycleId
+    ? retries.filter((r) => !r.cycle_id || r.cycle_id === cycleId)
+    : retries
+
+  const sorted = [...scoped].sort((a, b) => {
+    const schedDiff =
+      toTimestampMs(a.scheduled_for) - toTimestampMs(b.scheduled_for)
+    if (schedDiff !== 0) {
+      return schedDiff
     }
-    return (
-      new Date(a.scheduled_for).getTime() - new Date(b.scheduled_for).getTime()
-    )
+    const createdDiff =
+      toTimestampMs((a as { created_at?: Date | string | null }).created_at) -
+      toTimestampMs((b as { created_at?: Date | string | null }).created_at)
+    if (createdDiff !== 0) {
+      return createdDiff
+    }
+    return (a.attempt_number ?? 0) - (b.attempt_number ?? 0)
   })
 
   let startIndex = 0
@@ -147,7 +166,7 @@ export const handleBillingFailureStep = createStep(
       await subscriptionModuleService.listSubscriptionPaymentRetries({
         subscription_id: subscription.id,
       })
-    const episodeRetries = getEpisodeRetries(allRetries)
+    const episodeRetries = getEpisodeRetries(allRetries, input.cycle_id)
 
     const pendingRetries = episodeRetries.filter(
       (r) => r.status === RetryStatus.PENDING

@@ -50,12 +50,14 @@ const mockOrderStore: {
   convertDraftOrderCalls: string[]
   createOrderCalls: any[]
   deleteDraftOrderCalls: string[][]
+  overrideOrderTotal: any
 } = {
   orders: [],
   failConvertDraftOrder: false,
   convertDraftOrderCalls: [],
   createOrderCalls: [],
   deleteDraftOrderCalls: [],
+  overrideOrderTotal: undefined,
 }
 
 let mockOrderSeq = 1
@@ -84,7 +86,10 @@ jest.mock("@medusajs/medusa/core-flows", () => {
         sales_channel_id: input.sales_channel_id ?? null,
         currency_code: input.currency_code ?? "usd",
         email: input.email ?? null,
-        total: itemsSubtotal + shippingTotal,
+        total:
+          mockOrderStore.overrideOrderTotal !== undefined
+            ? mockOrderStore.overrideOrderTotal
+            : itemsSubtotal + shippingTotal,
         subtotal: itemsSubtotal,
         tax_total: 0,
         discount_total: 0,
@@ -194,6 +199,7 @@ function createBillingHarness(opts: MockHarnessOptions = {}) {
   mockOrderStore.convertDraftOrderCalls = []
   mockOrderStore.createOrderCalls = []
   mockOrderStore.deleteDraftOrderCalls = []
+  mockOrderStore.overrideOrderTotal = undefined
   mockOrderSeq = 1
 
   const state = {
@@ -1089,6 +1095,49 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
       expect(mockOrderStore.createOrderCalls[0].items[0].unit_price).toBe(49.99)
       expect(result.draft_order.total).toBe(49.99)
     })
+
+    it("reads BigNumber-like and numeric-string order.total under PricingMode.CATALOG when unit_price is omitted", async () => {
+      const { container, state } = createBillingHarness({
+        plans: [makePlan({ pricing_mode: PricingMode.CATALOG })],
+        subscriptions: [makeSubscription({ shipping_option_id: null })],
+        items: [makeSubItem({ variant_id: "var_base", quantity: 1 })],
+      })
+
+      mockOrderStore.overrideOrderTotal = {
+        numeric: 80,
+        valueOf: () => 80,
+        toString: () => "80",
+      }
+
+      const bigNumberRun = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "immediate",
+          force_cycle_key: "sub_1:c1:big",
+        },
+      })
+
+      expect(mockOrderStore.createOrderCalls[0].items[0].unit_price).toBeUndefined()
+      expect(bigNumberRun.result.already_existed).toBe(false)
+      expect(state.paymentCollections[0].amount).toBe(80)
+
+      const stringHarness = createBillingHarness({
+        plans: [makePlan({ pricing_mode: PricingMode.CATALOG })],
+        subscriptions: [makeSubscription({ shipping_option_id: null })],
+        items: [makeSubItem({ variant_id: "var_base", quantity: 1 })],
+      })
+      mockOrderStore.overrideOrderTotal = "80"
+
+      await generateSubscriptionDraftWorkflow(stringHarness.container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "immediate",
+          force_cycle_key: "sub_1:c1:str",
+        },
+      })
+
+      expect(stringHarness.state.paymentCollections[0].amount).toBe(80)
+    })
   })
 
   describe("draft_manual Billing Mode", () => {
@@ -1259,10 +1308,10 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
               confirm: true,
               capture_method: "manual",
               payment_method: "pm_card_visa",
-              idempotency_key: result.cycle.id,
+              idempotency_key: `${result.cycle.id}-attempt-0`,
             }),
             context: expect.objectContaining({
-              idempotency_key: result.cycle.id,
+              idempotency_key: `${result.cycle.id}-attempt-0`,
               account_holder: expect.objectContaining({
                 data: { id: "cus_stripe_123" },
               }),
@@ -1492,6 +1541,93 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
       expect(state.subscriptions[0].status).toBe(SubscriptionStatus.EXPIRED)
       expect(state.subscriptions[0].next_billing_at).toBeNull()
     })
+
+    it("retries a FAILED cycle that already has a draft_order_id using per-attempt idempotency_key and still deduplicates concurrent calls", async () => {
+      const failedCycle = {
+        id: "cycle_failed_1",
+        subscription_id: "sub_1",
+        cycle_number: 1,
+        cycle_key: "sub_1:c1:2026-05-01",
+        status: CycleStatus.FAILED,
+        draft_order_id: "order_old_failed_draft",
+        scheduled_for: new Date("2026-05-01T10:00:00.000Z"),
+        grace_expires_at: null,
+        converted_at: null,
+        paid_at: null,
+        metadata: { trigger: "scheduled", retry_attempt: 0 },
+        deleted_at: null,
+      }
+
+      const { container, state, paymentModuleService } = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        subscriptions: [
+          makeSubscription({
+            status: SubscriptionStatus.ON_HOLD,
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_card_visa",
+          }),
+        ],
+        items: [makeSubItem()],
+        cycles: [failedCycle],
+      })
+
+      mockOrderStore.orders.push({
+        id: "order_old_failed_draft",
+        status: OrderStatus.DRAFT,
+        is_draft_order: true,
+        region_id: "reg_1",
+        customer_id: "cust_1",
+        sales_channel_id: "sc_1",
+        currency_code: "usd",
+        total: 115,
+        subtotal: 100,
+        tax_total: 0,
+        discount_total: 0,
+        shipping_total: 15,
+        items: [{ id: "oli_old", variant_id: "var_1", quantity: 1, unit_price: 100 }],
+        shipping_methods: [],
+        metadata: null,
+      })
+
+      const retryRun = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "retry",
+          force_cycle_key: "sub_1:c1:2026-05-01",
+        },
+      })
+
+      expect(retryRun.result.already_existed).toBe(false)
+      expect(retryRun.result.cycle.id).toBe("cycle_failed_1")
+      expect(retryRun.result.cycle.status).toBe(CycleStatus.PAID)
+      expect(retryRun.result.draft_order.id).not.toBe("order_old_failed_draft")
+      expect(paymentModuleService.createPaymentSession).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            idempotency_key: "cycle_failed_1-attempt-1",
+          }),
+          context: expect.objectContaining({
+            idempotency_key: "cycle_failed_1-attempt-1",
+          }),
+        })
+      )
+      expect(state.subscriptions[0].status).toBe(SubscriptionStatus.ACTIVE)
+
+      // Duplicate call on the same settled cycle still short-circuits idempotently
+      const dupRun = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "retry",
+          force_cycle_key: "sub_1:c1:2026-05-01",
+        },
+      })
+      expect(dupRun.result.already_existed).toBe(true)
+      expect(dupRun.result.draft_order.id).toBe(retryRun.result.draft_order.id)
+      expect(paymentModuleService.createPaymentSession).toHaveBeenCalledTimes(1)
+    })
   })
 
   describe("handleBillingFailureWorkflow", () => {
@@ -1575,6 +1711,85 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
           }),
         ])
       )
+    })
+
+    it("handles multi-episode retry progression without looping at attempt 1 after an earlier cycle succeeded at attempt 2", async () => {
+      const { container, state } = createBillingHarness({
+        pluginOptions: { retry_intervals_hours: [12, 24] },
+        plans: [makePlan()],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            status: SubscriptionStatus.ACTIVE,
+            completed_cycles: 1,
+            last_cycle_at: new Date("2026-05-02T10:00:00.000Z"),
+            next_billing_at: new Date("2026-06-01T10:00:00.000Z"),
+          }),
+        ],
+        items: [makeSubItem()],
+        retries: [
+          // Prior Cycle 1 failed at attempt 1, then succeeded at attempt 2
+          {
+            id: "c1_retry_1",
+            subscription_id: "sub_1",
+            cycle_id: "cycle_1",
+            attempt_number: 1,
+            status: RetryStatus.FAILED,
+            scheduled_for: new Date("2026-05-01T22:00:00.000Z"),
+            attempted_at: new Date("2026-05-01T22:00:00.000Z"),
+          },
+          {
+            id: "c1_retry_2",
+            subscription_id: "sub_1",
+            cycle_id: "cycle_1",
+            attempt_number: 2,
+            status: RetryStatus.SUCCEEDED,
+            scheduled_for: new Date("2026-05-02T10:00:00.000Z"),
+            attempted_at: new Date("2026-05-02T10:00:00.000Z"),
+          },
+        ],
+      })
+
+      // Cycle 2 failure #1 -> attempt 1
+      const c2r1 = await handleBillingFailureWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          cycle_id: "cycle_2",
+          error_code: "card_declined",
+          error_message: "Insufficient funds",
+          failed_at: new Date("2026-06-01T10:00:00.000Z"),
+        },
+      })
+      expect(c2r1.result.outcome).toBe("retry_scheduled")
+      expect(c2r1.result.attempt_number).toBe(1)
+
+      // Cycle 2 failure #2 -> MUST advance to attempt 2 (not loop at attempt 1!)
+      const c2r2 = await handleBillingFailureWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          cycle_id: "cycle_2",
+          error_code: "card_declined",
+          error_message: "Insufficient funds",
+          failed_at: new Date("2026-06-01T22:00:00.000Z"),
+        },
+      })
+      expect(c2r2.result.outcome).toBe("retry_scheduled")
+      expect(c2r2.result.attempt_number).toBe(2)
+
+      // Cycle 2 failure #3 -> exhausts retries and transitions to failed
+      const c2r3 = await handleBillingFailureWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          cycle_id: "cycle_2",
+          error_code: "card_declined",
+          error_message: "Lost card",
+          failed_at: new Date("2026-06-02T22:00:00.000Z"),
+        },
+      })
+      expect(c2r3.result.outcome).toBe("exhausted")
+      expect(state.subscriptions[0].status).toBe(SubscriptionStatus.FAILED)
+      expect(state.subscriptions[0].next_billing_at).toBeNull()
+      expect(state.subscriptions[0].payment_retry_at).toBeNull()
     })
   })
 

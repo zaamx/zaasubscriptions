@@ -41,16 +41,71 @@ export type CreateCleanDraftOrderOutput = {
   currency_code: string
 }
 
-function computeFallbackOrderTotal(order: OrderDTO, items: ResolvedDraftOrderLineItem[]): number {
-  if (typeof order.total === "number" && Number.isFinite(order.total)) {
-    return order.total
+function toFiniteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") {
+    return null
   }
-  const itemsTotal = items.reduce(
-    (sum, item) => sum + Number(item.unit_price ?? 0) * Number(item.quantity ?? 1),
-    0
-  )
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null
+  }
+  if (typeof value === "string") {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  if (typeof value === "object") {
+    const obj = value as { numeric?: unknown; valueOf?: () => unknown }
+    if (obj.numeric !== undefined && obj.numeric !== null) {
+      const parsed = Number(obj.numeric)
+      if (Number.isFinite(parsed)) {
+        return parsed
+      }
+    }
+    if (typeof obj.valueOf === "function") {
+      const prim = obj.valueOf()
+      if (prim !== value) {
+        const parsed = Number(prim)
+        if (Number.isFinite(parsed)) {
+          return parsed
+        }
+      }
+    }
+    const strParsed = Number(String(value))
+    if (Number.isFinite(strParsed)) {
+      return strParsed
+    }
+  }
+  return null
+}
+
+function computeFallbackOrderTotal(
+  order: OrderDTO,
+  items: ResolvedDraftOrderLineItem[]
+): number {
+  const directTotal = toFiniteNumber(order.total)
+  if (directTotal !== null) {
+    return directTotal
+  }
+
+  const orderItems = Array.isArray(order.items) ? order.items : []
+  const itemsTotal =
+    orderItems.length > 0
+      ? orderItems.reduce((sum: number, item: any) => {
+          const itemTotal = toFiniteNumber(item?.total)
+          if (itemTotal !== null) {
+            return sum + itemTotal
+          }
+          const unitPrice = toFiniteNumber(item?.unit_price) ?? 0
+          const quantity = toFiniteNumber(item?.quantity) ?? 1
+          return sum + unitPrice * quantity
+        }, 0)
+      : items.reduce(
+          (sum, item) =>
+            sum + Number(item.unit_price ?? 0) * Number(item.quantity ?? 1),
+          0
+        )
+
   const shippingTotal = (order.shipping_methods ?? []).reduce(
-    (sum: number, sm: any) => sum + Number(sm.amount ?? 0),
+    (sum: number, sm: any) => sum + (toFiniteNumber(sm?.amount) ?? 0),
     0
   )
   return itemsTotal + shippingTotal

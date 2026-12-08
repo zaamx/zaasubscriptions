@@ -17,6 +17,7 @@ export type ChargeAndConvertDraftInput = {
   currency_code: string
   amount: number
   cycle_id: string
+  attempt_number?: number
   subscription_id: string
   provider_id: string
   payment_method_id: string
@@ -142,6 +143,13 @@ export const chargeAndConvertDraftStep = createStep(
       )
     }
 
+    const attemptNumber =
+      typeof input.attempt_number === "number" &&
+      Number.isFinite(input.attempt_number)
+        ? input.attempt_number
+        : 0
+    const idempotencyKey = `${input.cycle_id}-attempt-${attemptNumber}`
+
     const session = await paymentModule.createPaymentSession(
       input.payment_collection_id,
       {
@@ -153,20 +161,20 @@ export const chargeAndConvertDraftStep = createStep(
           confirm: true,
           capture_method: "manual",
           payment_method: input.payment_method_id,
-          idempotency_key: input.cycle_id,
+          idempotency_key: idempotencyKey,
           metadata: {
-            idempotency_key: input.cycle_id,
+            idempotency_key: idempotencyKey,
             subscription_id: input.subscription_id,
             subscription_cycle_id: input.cycle_id,
           },
         },
         context: {
-          idempotency_key: input.cycle_id,
+          idempotency_key: idempotencyKey,
           customer: input.customer,
           account_holder: input.account_holder,
         },
         metadata: {
-          idempotency_key: input.cycle_id,
+          idempotency_key: idempotencyKey,
           subscription_id: input.subscription_id,
           subscription_cycle_id: input.cycle_id,
         },
@@ -176,7 +184,7 @@ export const chargeAndConvertDraftStep = createStep(
     let authorizedPayment: PaymentDTO
     try {
       authorizedPayment = await paymentModule.authorizePaymentSession(session.id, {
-        idempotency_key: `${input.cycle_id}:auth`,
+        idempotency_key: `${idempotencyKey}:auth`,
         customer: input.customer,
         account_holder: input.account_holder,
       })

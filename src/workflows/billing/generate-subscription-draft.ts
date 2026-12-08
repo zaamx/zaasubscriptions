@@ -235,18 +235,29 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
       })
       const chargeInput = transform(
         { acquired, draftResult, paymentCollections, paymentMethod },
-        ({ acquired, draftResult, paymentCollections, paymentMethod }) => ({
-          order_id: draftResult!.draft_order.id,
-          payment_collection_id: paymentCollections![0].id,
-          currency_code: draftResult!.currency_code,
-          amount: draftResult!.amount,
-          cycle_id: acquired.cycle.id,
-          subscription_id: acquired.subscription.id,
-          provider_id: paymentMethod.provider_id,
-          payment_method_id: paymentMethod.payment_method_id,
-          customer: paymentMethod.customer,
-          account_holder: paymentMethod.account_holder,
-        })
+        ({ acquired, draftResult, paymentCollections, paymentMethod }) => {
+          const cycleMeta = acquired.cycle.metadata as Record<
+            string,
+            unknown
+          > | null
+          const attemptNumber =
+            typeof cycleMeta?.retry_attempt === "number"
+              ? cycleMeta.retry_attempt
+              : 0
+          return {
+            order_id: draftResult!.draft_order.id,
+            payment_collection_id: paymentCollections![0].id,
+            currency_code: draftResult!.currency_code,
+            amount: draftResult!.amount,
+            cycle_id: acquired.cycle.id,
+            attempt_number: attemptNumber,
+            subscription_id: acquired.subscription.id,
+            provider_id: paymentMethod.provider_id,
+            payment_method_id: paymentMethod.payment_method_id,
+            customer: paymentMethod.customer,
+            account_holder: paymentMethod.account_holder,
+          }
+        }
       )
       return chargeAndConvertDraftStep(chargeInput)
     })
