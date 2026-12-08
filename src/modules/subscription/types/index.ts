@@ -124,7 +124,11 @@ export const SubscriptionWorkflowEvents = {
   CREATED: "subscription.created",
   DRAFT_CREATED: "subscription.draft_created",
   CYCLE_PAID: "subscription.cycle_paid",
+  CYCLE_AUTHORIZED: "subscription.cycle_authorized",
+  CYCLE_SKIPPED: "subscription.cycle_skipped",
+  CYCLE_CANCELED: "subscription.cycle_canceled",
   STATUS_CHANGED: "subscription.status_changed",
+  EXPIRED: "subscription.expired",
   PAYMENT_FAILED_PERMANENTLY: "subscription.payment_failed_permanently",
 } as const
 
