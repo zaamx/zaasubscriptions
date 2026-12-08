@@ -2111,6 +2111,17 @@ describe("Scheduled jobs & event subscribers (Task 8)", () => {
         container: deferredHarness.container,
       } as any)
       expect(deferredHarness.state.cycles[1].status).toBe(CycleStatus.CANCELED)
+      expect(deferredHarness.state.subscriptions[1].status).toBe(
+        SubscriptionStatus.ACTIVE
+      )
+      expect(
+        deferredHarness.state.subscriptions[1].next_billing_at
+      ).toBeTruthy()
+      expect(
+        new Date(
+          deferredHarness.state.subscriptions[1].next_billing_at
+        ).toISOString()
+      ).toBe("2026-06-01T10:00:00.000Z")
       expect(deferredHarness.state.subscriptions[1].completed_cycles).toBe(0)
       expect(deferredHarness.state.subscriptions[1].skipped_cycles_count).toBe(
         1

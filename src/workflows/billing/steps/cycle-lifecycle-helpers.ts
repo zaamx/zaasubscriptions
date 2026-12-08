@@ -413,7 +413,9 @@ export function resolveSkippedCycleSubscriptionPatch(params: {
   return {
     patch: {
       ...basePatch,
-      next_billing_at: null,
+      ...(previousStatus === SubscriptionStatus.ON_HOLD
+        ? { next_billing_at: null }
+        : {}),
     },
     putOnHold: false,
     expired: false,
