@@ -28,8 +28,8 @@ import {
 import { getSubscriptionPluginOptions } from "../../modules/subscription/utils/plugin-options"
 import {
   type RetryCompensationSnapshot,
-  computeNextCycleBillingDate,
   fetchOrderWithPayments,
+  resolveSkippedCycleSubscriptionPatch,
   resolveSubscriptionAndPlan,
   toDateOrNull,
   transitionPendingRetries,
@@ -86,12 +86,6 @@ type GraceCompensationData = {
   }
   canceled_retries: RetryCompensationSnapshot[]
 }
-
-const TERMINAL_STATUSES = new Set<string>([
-  SubscriptionStatus.CANCELED,
-  SubscriptionStatus.EXPIRED,
-  SubscriptionStatus.FAILED,
-])
 
 export const prepareExpireGraceCycleStep = createStep(
   "prepare-expire-grace-cycle",
@@ -182,6 +176,11 @@ export const prepareExpireGraceCycleStep = createStep(
       subscription.status === SubscriptionStatus.ACTIVE ||
       subscription.status === SubscriptionStatus.PENDING
 
+    const endAt = toDateOrNull(subscription.end_at)
+    const alreadyPastEndAt = Boolean(
+      canAdvanceStatus && endAt && endAt.getTime() <= now.getTime()
+    )
+
     const cycleMeta = cycle.metadata as Record<string, unknown> | null
     const hasPreResolvedCustomDate = Boolean(
       toDateOrNull(
@@ -192,6 +191,7 @@ export const prepareExpireGraceCycleStep = createStep(
     )
 
     const needsCustomHook =
+      !alreadyPastEndAt &&
       !willReachMaxSkipped &&
       canAdvanceStatus &&
       plan?.billing_anchor_mode === BillingAnchorMode.CUSTOM_HOOK &&
@@ -275,65 +275,26 @@ export const applyExpireGraceCycleStep = createStep(
     const draftDeleted = Boolean(draftOrderIdToDelete)
 
     const nextSkippedCount = (subscription.skipped_cycles_count ?? 0) + 1
-    let subPatch: Record<string, unknown> = {
-      id: subscription.id,
-      skipped_cycles_count: nextSkippedCount,
-    }
-    let putOnHold = false
-    let shouldCancelRetries = false
+    const canAdvanceSchedule =
+      previousStatus === SubscriptionStatus.PENDING_PAYMENT ||
+      previousStatus === SubscriptionStatus.ACTIVE ||
+      previousStatus === SubscriptionStatus.PENDING
 
-    if (TERMINAL_STATUSES.has(previousStatus)) {
-      subPatch = {
-        ...subPatch,
-        next_billing_at: null,
-        payment_retry_at: null,
-      }
-    } else if (previousStatus === SubscriptionStatus.PENDING_CANCEL) {
-      subPatch = {
-        ...subPatch,
-        next_billing_at: null,
-        payment_retry_at: null,
-      }
-    } else if (prepared.will_reach_max_skipped) {
-      putOnHold = true
-      shouldCancelRetries = true
-      subPatch = {
-        ...subPatch,
-        status: SubscriptionStatus.ON_HOLD,
-        next_billing_at: null,
-        payment_retry_at: null,
-      }
-    } else if (previousStatus === SubscriptionStatus.ON_HOLD) {
-      subPatch = {
-        ...subPatch,
-        next_billing_at: null,
-      }
-    } else {
-      const computedNext = computeNextCycleBillingDate({
-        cycle,
-        subscription,
-        plan,
-        defaultTimezone: prepared.default_timezone,
-        customNextBillingDate: params.custom_next_billing_date,
-      })
-      const endAt = toDateOrNull(subscription.end_at)
-      if (endAt && computedNext.getTime() > endAt.getTime()) {
-        shouldCancelRetries = true
-        subPatch = {
-          ...subPatch,
-          status: SubscriptionStatus.EXPIRED,
-          next_billing_at: null,
-          payment_retry_at: null,
-        }
-      } else {
-        subPatch = {
-          ...subPatch,
-          status: SubscriptionStatus.ACTIVE,
-          next_billing_at: computedNext,
-          payment_retry_at: null,
-        }
-      }
-    }
+    const {
+      patch: subPatch,
+      putOnHold,
+      shouldCancelRetries,
+    } = resolveSkippedCycleSubscriptionPatch({
+      subscription,
+      plan,
+      cycle,
+      nextSkippedCount,
+      willReachMaxSkipped: prepared.will_reach_max_skipped,
+      canAdvanceSchedule,
+      now,
+      defaultTimezone: prepared.default_timezone,
+      customNextBillingDate: params.custom_next_billing_date,
+    })
 
     let updatedCycle: SubscriptionCycleDTO
     let updatedSubscription: SubscriptionDTO

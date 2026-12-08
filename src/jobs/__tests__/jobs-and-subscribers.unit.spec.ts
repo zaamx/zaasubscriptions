@@ -2116,5 +2116,176 @@ describe("Scheduled jobs & event subscribers (Task 8)", () => {
         1
       )
     })
+
+    it("does not treat order.total === null or empty string with no payments as captured", async () => {
+      const harness = createJobHarness({
+        subscriptions: [
+          makeSubscription({
+            id: "sub_null_total",
+            status: SubscriptionStatus.PENDING_PAYMENT,
+          }),
+          makeSubscription({
+            id: "sub_empty_total",
+            status: SubscriptionStatus.PENDING_PAYMENT,
+          }),
+        ],
+        cycles: [
+          makeCycle({
+            id: "cycle_null_total",
+            subscription_id: "sub_null_total",
+            cycle_key: "sub_null_total:c1:2026-05-01",
+            status: CycleStatus.DRAFT_OPEN,
+            draft_order_id: "order_null_total",
+          }),
+          makeCycle({
+            id: "cycle_empty_total",
+            subscription_id: "sub_empty_total",
+            cycle_key: "sub_empty_total:c1:2026-05-01",
+            status: CycleStatus.DRAFT_OPEN,
+            draft_order_id: "order_empty_total",
+          }),
+        ],
+        orders: [
+          makeOrder({
+            id: "order_null_total",
+            status: OrderStatus.PENDING,
+            is_draft_order: false,
+            total: null as any,
+            payment_collections: [],
+          }),
+          makeOrder({
+            id: "order_empty_total",
+            status: OrderStatus.PENDING,
+            is_draft_order: false,
+            total: "" as any,
+            payment_collections: [],
+          }),
+        ],
+      })
+
+      await draftOrderConvertedHandler({
+        event: {
+          name: OrderWorkflowEvents.PLACED,
+          data: { id: "order_null_total" },
+        },
+        container: harness.container,
+      } as any)
+
+      await draftOrderConvertedHandler({
+        event: {
+          name: OrderWorkflowEvents.PLACED,
+          data: { id: "order_empty_total" },
+        },
+        container: harness.container,
+      } as any)
+
+      expect(harness.state.cycles[0].status).toBe(CycleStatus.DRAFT_OPEN)
+      expect(harness.state.cycles[1].status).toBe(CycleStatus.DRAFT_OPEN)
+      expect(harness.state.subscriptions[0].status).toBe(
+        SubscriptionStatus.PENDING_PAYMENT
+      )
+      expect(harness.state.subscriptions[1].status).toBe(
+        SubscriptionStatus.PENDING_PAYMENT
+      )
+      expect(harness.state.emittedEvents).toHaveLength(0)
+    })
+
+    it("expires subscription instead of reactivating when end_at <= now on grace expiration or order cancel (even when computedNext <= end_at)", async () => {
+      const now = new Date("2026-05-12T10:00:00.000Z")
+      const endAt = new Date("2026-05-08T10:00:00.000Z")
+      const scheduledFor = new Date("2026-05-01T10:00:00.000Z")
+      const graceExpired = new Date("2026-05-11T10:00:00.000Z")
+
+      const shortIntervalPlan = makePlan({
+        id: "plan_5d",
+        interval_unit: IntervalUnit.DAY,
+        interval_count: 5,
+        grace_days: 10,
+        max_skipped_cycles: 3,
+      })
+
+      const harness = createJobHarness({
+        plans: [shortIntervalPlan],
+        subscriptions: [
+          makeSubscription({
+            id: "sub_grace_past_end",
+            plan_id: "plan_5d",
+            status: SubscriptionStatus.PENDING_PAYMENT,
+            next_billing_at: scheduledFor,
+            end_at: endAt,
+            skipped_cycles_count: 0,
+          }),
+          makeSubscription({
+            id: "sub_cancel_past_end",
+            plan_id: "plan_5d",
+            status: SubscriptionStatus.PENDING_PAYMENT,
+            next_billing_at: scheduledFor,
+            end_at: endAt,
+            skipped_cycles_count: 0,
+          }),
+        ],
+        orders: [
+          makeOrder({
+            id: "order_grace_past_end",
+            status: OrderStatus.DRAFT,
+            is_draft_order: true,
+          }),
+          makeOrder({
+            id: "order_cancel_past_end",
+            status: OrderStatus.CANCELED,
+            is_draft_order: false,
+          }),
+        ],
+        cycles: [
+          makeCycle({
+            id: "cycle_grace_past_end",
+            subscription_id: "sub_grace_past_end",
+            cycle_key: "sub_grace_past_end:c1:2026-05-01",
+            status: CycleStatus.DRAFT_OPEN,
+            draft_order_id: "order_grace_past_end",
+            scheduled_for: scheduledFor,
+            grace_expires_at: graceExpired,
+          }),
+          makeCycle({
+            id: "cycle_cancel_past_end",
+            subscription_id: "sub_cancel_past_end",
+            cycle_key: "sub_cancel_past_end:c1:2026-05-01",
+            status: CycleStatus.DRAFT_OPEN,
+            draft_order_id: "order_cancel_past_end",
+            scheduled_for: scheduledFor,
+            grace_expires_at: graceExpired,
+          }),
+        ],
+      })
+
+      const graceRes = await workflowsBarrel
+        .expireGraceCycleWorkflow(harness.container)
+        .run({
+          input: { cycle_id: "cycle_grace_past_end", now },
+        })
+
+      expect(graceRes.result.skipped).toBe(true)
+      expect(graceRes.result.subscription.status).toBe(
+        SubscriptionStatus.EXPIRED
+      )
+      expect(graceRes.result.subscription.next_billing_at).toBeNull()
+
+      const cancelRes = await workflowsBarrel
+        .handleCycleOrderCanceledWorkflow(harness.container)
+        .run({
+          input: { order_id: "order_cancel_past_end", canceled_at: now },
+        })
+
+      expect(cancelRes.result.handled).toBe(true)
+      expect(cancelRes.result.subscription?.status).toBe(
+        SubscriptionStatus.EXPIRED
+      )
+      expect(cancelRes.result.subscription?.next_billing_at).toBeNull()
+      expect(
+        harness.state.emittedEvents.filter(
+          (e) => e.name === "subscription.expired"
+        )
+      ).toHaveLength(2)
+    })
   })
 })

@@ -60,6 +60,42 @@ export function toDateOrNull(
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+export function toFiniteNumberOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") {
+    return null
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null
+  }
+  if (typeof value === "string") {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  if (typeof value === "object") {
+    const obj = value as { numeric?: unknown; valueOf?: () => unknown }
+    if (obj.numeric !== undefined && obj.numeric !== null) {
+      const parsed = Number(obj.numeric)
+      if (Number.isFinite(parsed)) {
+        return parsed
+      }
+    }
+    if (typeof obj.valueOf === "function") {
+      const prim = obj.valueOf()
+      if (prim !== value) {
+        const parsed = Number(prim)
+        if (Number.isFinite(parsed)) {
+          return parsed
+        }
+      }
+    }
+    const strParsed = Number(String(value))
+    if (Number.isFinite(strParsed)) {
+      return strParsed
+    }
+  }
+  return null
+}
+
 export function toPlanScheduleSpec(
   plan: SubscriptionPlanDTO,
   defaultTimezone: string
@@ -236,6 +272,155 @@ export function resolvePostCycleSubscriptionUpdate(params: {
   }
 }
 
+const TERMINAL_SUBSCRIPTION_STATUSES = new Set<string>([
+  SubscriptionStatus.CANCELED,
+  SubscriptionStatus.EXPIRED,
+  SubscriptionStatus.FAILED,
+])
+
+export function resolveSkippedCycleSubscriptionPatch(params: {
+  subscription: SubscriptionDTO
+  plan: SubscriptionPlanDTO | null
+  cycle: SubscriptionCycleDTO
+  nextSkippedCount: number
+  willReachMaxSkipped: boolean
+  canAdvanceSchedule: boolean
+  now: Date
+  defaultTimezone: string
+  customNextBillingDate?: Date | string | null
+  completedCycles?: number
+}): {
+  patch: Record<string, unknown>
+  putOnHold: boolean
+  expired: boolean
+  shouldCancelRetries: boolean
+} {
+  const {
+    subscription,
+    plan,
+    cycle,
+    nextSkippedCount,
+    willReachMaxSkipped,
+    canAdvanceSchedule,
+    now,
+    defaultTimezone,
+    customNextBillingDate,
+    completedCycles,
+  } = params
+
+  const previousStatus = subscription.status as SubscriptionStatus
+  const basePatch: Record<string, unknown> = {
+    id: subscription.id,
+    skipped_cycles_count: nextSkippedCount,
+    ...(completedCycles !== undefined
+      ? { completed_cycles: completedCycles }
+      : {}),
+  }
+
+  if (TERMINAL_SUBSCRIPTION_STATUSES.has(previousStatus)) {
+    return {
+      patch: {
+        ...basePatch,
+        next_billing_at: null,
+        payment_retry_at: null,
+      },
+      putOnHold: false,
+      expired: false,
+      shouldCancelRetries: false,
+    }
+  }
+
+  if (previousStatus === SubscriptionStatus.PENDING_CANCEL) {
+    return {
+      patch: {
+        ...basePatch,
+        next_billing_at: null,
+        payment_retry_at: null,
+      },
+      putOnHold: false,
+      expired: false,
+      shouldCancelRetries: false,
+    }
+  }
+
+  const endAt = toDateOrNull(subscription.end_at)
+  if (canAdvanceSchedule && endAt && endAt.getTime() <= now.getTime()) {
+    return {
+      patch: {
+        ...basePatch,
+        status: SubscriptionStatus.EXPIRED,
+        next_billing_at: null,
+        payment_retry_at: null,
+      },
+      putOnHold: false,
+      expired: true,
+      shouldCancelRetries: true,
+    }
+  }
+
+  if (willReachMaxSkipped) {
+    return {
+      patch: {
+        ...basePatch,
+        status: SubscriptionStatus.ON_HOLD,
+        next_billing_at: null,
+        payment_retry_at: null,
+      },
+      putOnHold: true,
+      expired: false,
+      shouldCancelRetries: true,
+    }
+  }
+
+  if (canAdvanceSchedule) {
+    const computedNext = computeNextCycleBillingDate({
+      cycle,
+      subscription,
+      plan,
+      defaultTimezone,
+      customNextBillingDate,
+    })
+    if (
+      endAt &&
+      (computedNext.getTime() > endAt.getTime() ||
+        endAt.getTime() <= now.getTime())
+    ) {
+      return {
+        patch: {
+          ...basePatch,
+          status: SubscriptionStatus.EXPIRED,
+          next_billing_at: null,
+          payment_retry_at: null,
+        },
+        putOnHold: false,
+        expired: true,
+        shouldCancelRetries: true,
+      }
+    }
+    return {
+      patch: {
+        ...basePatch,
+        status: SubscriptionStatus.ACTIVE,
+        next_billing_at: computedNext,
+        payment_retry_at: null,
+      },
+      putOnHold: false,
+      expired: false,
+      shouldCancelRetries: false,
+    }
+  }
+
+  return {
+    patch: {
+      ...basePatch,
+      next_billing_at: null,
+    },
+    putOnHold: false,
+    expired: false,
+    shouldCancelRetries: false,
+  }
+}
+
 export async function transitionPendingRetries(
   service: SubscriptionModuleService,
   params: {
@@ -375,8 +560,8 @@ export function inspectOrderPaymentState(
     }
   }
 
-  const totalNum = Number(order.total)
-  if (Number.isFinite(totalNum) && totalNum <= 0) {
+  const totalNum = toFiniteNumberOrNull(order.total)
+  if (totalNum !== null && totalNum <= 0) {
     return {
       outcome: "captured",
       payment_id: null,

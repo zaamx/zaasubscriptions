@@ -25,8 +25,8 @@ import {
 import { getSubscriptionPluginOptions } from "../../modules/subscription/utils/plugin-options"
 import {
   type RetryCompensationSnapshot,
-  computeNextCycleBillingDate,
   findNonDeletedCycleByOrderId,
+  resolveSkippedCycleSubscriptionPatch,
   resolveSubscriptionAndPlan,
   toDateOrNull,
   transitionPendingRetries,
@@ -88,12 +88,6 @@ const ALREADY_HANDLED_CYCLE_STATUSES = new Set<string>([
   CycleStatus.CANCELED,
   CycleStatus.SKIPPED,
   CycleStatus.FAILED,
-])
-
-const TERMINAL_SUBSCRIPTION_STATUSES = new Set<string>([
-  SubscriptionStatus.CANCELED,
-  SubscriptionStatus.EXPIRED,
-  SubscriptionStatus.FAILED,
 ])
 
 export const prepareCycleOrderCanceledStep = createStep(
@@ -169,6 +163,11 @@ export const prepareCycleOrderCanceledStep = createStep(
         subscription.status === SubscriptionStatus.ACTIVE ||
         subscription.status === SubscriptionStatus.PENDING)
 
+    const endAt = toDateOrNull(subscription.end_at)
+    const alreadyPastEndAt = Boolean(
+      canAdvanceOnCancel && endAt && endAt.getTime() <= canceledAt.getTime()
+    )
+
     const cycleMeta = cycle.metadata as Record<string, unknown> | null
     const hasPreResolvedCustomDate = Boolean(
       toDateOrNull(
@@ -179,6 +178,7 @@ export const prepareCycleOrderCanceledStep = createStep(
     )
 
     const needsCustomHook =
+      !alreadyPastEndAt &&
       !willReachMaxSkipped &&
       canAdvanceOnCancel &&
       plan?.billing_anchor_mode === BillingAnchorMode.CUSTOM_HOOK &&
@@ -277,55 +277,28 @@ export const applyCycleOrderCanceledStep = createStep(
       ? Math.max(0, (subscription.completed_cycles ?? 0) - 1)
       : subscription.completed_cycles ?? 0
 
-    let subPatch: Record<string, unknown> = {
-      id: subscription.id,
-      skipped_cycles_count: nextSkippedCount,
-      completed_cycles: nextCompletedCycles,
-    }
-    let putOnHold = false
-    let expired = false
+    const canAdvanceSchedule =
+      previousCycleStatus === CycleStatus.DRAFT_OPEN &&
+      (previousStatus === SubscriptionStatus.PENDING_PAYMENT ||
+        previousStatus === SubscriptionStatus.ACTIVE ||
+        previousStatus === SubscriptionStatus.PENDING)
 
-    if (!TERMINAL_SUBSCRIPTION_STATUSES.has(previousStatus)) {
-      if (prepared.will_reach_max_skipped) {
-        putOnHold = true
-        subPatch = {
-          ...subPatch,
-          status: SubscriptionStatus.ON_HOLD,
-          next_billing_at: null,
-          payment_retry_at: null,
-        }
-      } else if (
-        previousCycleStatus === CycleStatus.DRAFT_OPEN &&
-        (previousStatus === SubscriptionStatus.PENDING_PAYMENT ||
-          previousStatus === SubscriptionStatus.ACTIVE ||
-          previousStatus === SubscriptionStatus.PENDING)
-      ) {
-        const computedNext = computeNextCycleBillingDate({
-          cycle,
-          subscription,
-          plan,
-          defaultTimezone: prepared.default_timezone,
-          customNextBillingDate: params.custom_next_billing_date,
-        })
-        const endAt = toDateOrNull(subscription.end_at)
-        if (endAt && computedNext.getTime() > endAt.getTime()) {
-          expired = true
-          subPatch = {
-            ...subPatch,
-            status: SubscriptionStatus.EXPIRED,
-            next_billing_at: null,
-            payment_retry_at: null,
-          }
-        } else {
-          subPatch = {
-            ...subPatch,
-            status: SubscriptionStatus.ACTIVE,
-            next_billing_at: computedNext,
-            payment_retry_at: null,
-          }
-        }
-      }
-    }
+    const {
+      patch: subPatch,
+      putOnHold,
+      expired,
+    } = resolveSkippedCycleSubscriptionPatch({
+      subscription,
+      plan,
+      cycle,
+      nextSkippedCount,
+      willReachMaxSkipped: prepared.will_reach_max_skipped,
+      canAdvanceSchedule,
+      now: canceledAt,
+      defaultTimezone: prepared.default_timezone,
+      customNextBillingDate: params.custom_next_billing_date,
+      completedCycles: nextCompletedCycles,
+    })
 
     let updatedSubscription: SubscriptionDTO
     try {
