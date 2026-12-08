@@ -9,6 +9,7 @@ import {
   ActorType,
   BillingMode,
   type BillingModeValue,
+  PricingMode,
   type ProductSubscriptionConfigDTO,
   StartMode,
   type SubscriptionPlanDTO,
@@ -106,7 +107,7 @@ export type ItemToValidate = {
   metadata?: Record<string, unknown> | null
 }
 
-const ACTOR_TYPES = new Set<string>(Object.values(ActorType))
+export const ACTOR_TYPES = new Set<string>(Object.values(ActorType))
 const START_MODES = new Set<string>(Object.values(StartMode))
 const BILLING_MODES = new Set<string>(Object.values(BillingMode))
 
@@ -238,12 +239,20 @@ export async function validateItemsWithProductConfigs(params: {
     }) => Promise<{ data?: any[] }>
   }
   items: ItemToValidate[]
+  actorType?: ActorType | null
+  enforceOverridePricePolicy?: boolean
 }): Promise<{
   normalizedItems: ValidatedSubscriptionItemHookPayload[]
   plans: SubscriptionPlanDTO[]
   plansById: Record<string, SubscriptionPlanDTO>
 }> {
-  const { subscriptionModuleService, query, items } = params
+  const {
+    subscriptionModuleService,
+    query,
+    items,
+    actorType,
+    enforceOverridePricePolicy = true,
+  } = params
 
   if (!Array.isArray(items) || items.length === 0) {
     throw new MedusaError(
@@ -294,6 +303,12 @@ export async function validateItemsWithProductConfigs(params: {
       raw.override_unit_price !== undefined &&
       raw.override_unit_price !== null
     ) {
+      if (enforceOverridePricePolicy && actorType === ActorType.CUSTOMER) {
+        throw new MedusaError(
+          MedusaError.Types.NOT_ALLOWED,
+          "Customers are not allowed to specify override_unit_price"
+        )
+      }
       if (
         typeof raw.override_unit_price !== "number" ||
         !Number.isFinite(raw.override_unit_price) ||
@@ -445,6 +460,17 @@ export async function validateItemsWithProductConfigs(params: {
         `Subscription plan "${item.plan_id}" is missing or inactive`
       )
     }
+    if (
+      enforceOverridePricePolicy &&
+      item.override_unit_price !== undefined &&
+      item.override_unit_price !== null &&
+      resolvedPlan.pricing_mode !== PricingMode.FIXED_OVERRIDE
+    ) {
+      throw new MedusaError(
+        MedusaError.Types.INVALID_DATA,
+        `override_unit_price is only allowed when plan "${resolvedPlan.id}" uses pricing_mode "fixed_override"`
+      )
+    }
     plansMap.set(item.plan_id, resolvedPlan)
   }
 
@@ -588,6 +614,7 @@ export const validateItemsAndPlansStep = createStep(
         subscriptionModuleService,
         query,
         items: input.items,
+        actorType,
       })
 
     const now = new Date()

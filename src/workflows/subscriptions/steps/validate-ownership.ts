@@ -23,38 +23,25 @@ export type ValidateSubscriptionOwnershipOutput = {
   subscription: SubscriptionDTO
   plan: SubscriptionPlanDTO | null
   items: SubscriptionItemDTO[]
+  customer_id: string | null
 }
 
-async function resolveLinkedCustomerIds(
+async function resolveLinkedCustomerId(
   container: { resolve: (key: string) => any },
   subscriptionId: string
-): Promise<string[]> {
-  try {
-    const query = container.resolve(ContainerRegistrationKeys.QUERY)
-    const { data } = await query.graph({
-      entity: "subscription",
-      fields: ["id", "customer.id", "customers.id"],
-      filters: { id: subscriptionId },
-    })
-    const row = data?.[0]
-    if (!row) {
-      return []
-    }
-    const ids: string[] = []
-    if (row.customer?.id && typeof row.customer.id === "string") {
-      ids.push(row.customer.id)
-    }
-    if (Array.isArray(row.customers)) {
-      for (const c of row.customers) {
-        if (c?.id && typeof c.id === "string") {
-          ids.push(c.id)
-        }
-      }
-    }
-    return ids
-  } catch {
-    return []
+): Promise<string | null> {
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const { data } = await query.graph({
+    entity: "subscription",
+    fields: ["id", "customer.id"],
+    filters: { id: subscriptionId },
+  })
+  const row = data?.[0]
+  if (row?.customer?.id && typeof row.customer.id === "string") {
+    const trimmed = row.customer.id.trim()
+    return trimmed.length > 0 ? trimmed : null
   }
+  return null
 }
 
 /**
@@ -107,6 +94,15 @@ export const validateSubscriptionOwnershipStep = createStep(
       )
     }
 
+    const ownerCustomerId =
+      typeof subscription.customer_id === "string" &&
+      subscription.customer_id.trim().length > 0
+        ? subscription.customer_id.trim()
+        : null
+
+    const resolvedCustomerId =
+      ownerCustomerId ?? (await resolveLinkedCustomerId(container, subscription.id))
+
     if (input.customer_id !== undefined && input.customer_id !== null) {
       const actorCustomerId =
         typeof input.customer_id === "string" ? input.customer_id.trim() : ""
@@ -117,30 +113,11 @@ export const validateSubscriptionOwnershipStep = createStep(
         )
       }
 
-      const ownerCustomerId =
-        typeof subscription.customer_id === "string" &&
-        subscription.customer_id.trim().length > 0
-          ? subscription.customer_id.trim()
-          : null
-
-      if (ownerCustomerId) {
-        if (ownerCustomerId !== actorCustomerId) {
-          throw new MedusaError(
-            MedusaError.Types.NOT_ALLOWED,
-            `Customer "${actorCustomerId}" is not allowed to access subscription "${subscription.id}"`
-          )
-        }
-      } else {
-        const linkedIds = await resolveLinkedCustomerIds(
-          container,
-          subscription.id
+      if (!resolvedCustomerId || resolvedCustomerId !== actorCustomerId) {
+        throw new MedusaError(
+          MedusaError.Types.NOT_ALLOWED,
+          `Customer "${actorCustomerId}" is not allowed to access subscription "${subscription.id}"`
         )
-        if (!linkedIds.includes(actorCustomerId)) {
-          throw new MedusaError(
-            MedusaError.Types.NOT_ALLOWED,
-            `Customer "${actorCustomerId}" is not allowed to access subscription "${subscription.id}"`
-          )
-        }
       }
     }
 
@@ -148,6 +125,7 @@ export const validateSubscriptionOwnershipStep = createStep(
       subscription,
       plan,
       items,
+      customer_id: resolvedCustomerId,
     })
   }
 )

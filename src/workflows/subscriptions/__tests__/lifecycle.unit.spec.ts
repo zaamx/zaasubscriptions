@@ -778,6 +778,12 @@ function createLifecycleHarness(opts: HarnessOptions = {}) {
         }
       }
       if (args.entity === "subscription") {
+        if (
+          Array.isArray(args.fields) &&
+          args.fields.some((f: string) => f.startsWith("customers"))
+        ) {
+          throw new Error('Invalid relation "customers" on entity "subscription"')
+        }
         const id = args.filters?.id
         return {
           data: state.subscriptions
@@ -1930,6 +1936,314 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
       expect(
         updateSubscriptionWorkflow.hooks.validateSubscriptionItems
       ).toBeDefined()
+    })
+
+    it("resolves ownership via subscription_customer link with fields ['id', 'customer.id'] and passes resolved customer_id to validateSubscriptionItems", async () => {
+      const hookSpy = jest.fn()
+      updateValidateHookImpl = async (payload) => {
+        hookSpy(payload)
+        return new StepResponse(undefined)
+      }
+
+      try {
+        const { container, query } = createLifecycleHarness({
+          subscriptions: [
+            makeSubscription({
+              id: "sub_link_owner",
+              customer_id: null,
+              plan_id: "plan_monthly",
+            }),
+          ],
+          items: [
+            makeSubItem({
+              id: "subitem_link_1",
+              subscription_id: "sub_link_owner",
+              variant_id: "var_1",
+              product_id: "prod_1",
+            }),
+          ],
+          subscriptionCustomerLinks: [
+            { subscription_id: "sub_link_owner", customer_id: "cust_1" },
+          ],
+        })
+
+        const { result } = await updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_link_owner",
+            customer_id: "cust_1",
+            items: [{ variant_id: "var_2", quantity: 3 }],
+          },
+        })
+
+        expect(result.id).toBe("sub_link_owner")
+        expect(query.graph).toHaveBeenCalledWith({
+          entity: "subscription",
+          fields: ["id", "customer.id"],
+          filters: { id: "sub_link_owner" },
+        })
+        expect(hookSpy).toHaveBeenCalledTimes(1)
+        expect(hookSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            customer_id: "cust_1",
+          })
+        )
+      } finally {
+        updateValidateHookImpl = null
+      }
+    })
+
+    it("updates scalar-only fields cleanly without invoking validateSubscriptionItems hook", async () => {
+      const hookSpy = jest.fn()
+      updateValidateHookImpl = async (payload) => {
+        hookSpy(payload)
+        throw new Error("Should not invoke validateSubscriptionItems on scalar update")
+      }
+
+      try {
+        const { container, state } = createLifecycleHarness({
+          subscriptions: [
+            makeSubscription({
+              id: "sub_scalar",
+              customer_id: "cust_1",
+              shipping_address_id: "caddr_old",
+              billing_mode: BillingMode.DRAFT_MANUAL,
+              metadata: { a: 1 },
+            }),
+          ],
+          items: [makeSubItem({ id: "subitem_1", subscription_id: "sub_scalar" })],
+        })
+
+        const { result } = await updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_scalar",
+            customer_id: "cust_1",
+            shipping_address_id: "caddr_new",
+            billing_mode: BillingMode.AUTO_CHARGE,
+            metadata: { a: 2, note: "updated" },
+          },
+        })
+
+        expect(hookSpy).not.toHaveBeenCalled()
+        expect(result.shipping_address_id).toBe("caddr_new")
+        expect(result.billing_mode).toBe(BillingMode.AUTO_CHARGE)
+        expect(result.metadata).toEqual({ a: 2, note: "updated" })
+        expect(state.items.filter((i) => !i.deleted_at)).toHaveLength(1)
+      } finally {
+        updateValidateHookImpl = null
+      }
+    })
+
+    it("rolls back subscription fields and restores soft-deleted items when createSubscriptionItems fails inside applySubscriptionUpdateStep", async () => {
+      const { container, state, subscriptionModuleService } =
+        createLifecycleHarness({
+          subscriptions: [
+            makeSubscription({
+              id: "sub_atomic",
+              customer_id: "cust_1",
+              shipping_address_id: "caddr_orig",
+            }),
+          ],
+          items: [
+            makeSubItem({
+              id: "subitem_orig",
+              subscription_id: "sub_atomic",
+              variant_id: "var_1",
+              quantity: 1,
+            }),
+          ],
+        })
+
+      subscriptionModuleService.createSubscriptionItems = jest
+        .fn()
+        .mockRejectedValueOnce(new Error("Simulated item insert failure"))
+
+      await expect(
+        updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_atomic",
+            shipping_address_id: "caddr_failed_update",
+            items: [{ variant_id: "var_2", quantity: 4 }],
+          },
+        })
+      ).rejects.toMatchObject({
+        message: expect.stringContaining("Simulated item insert failure"),
+      })
+
+      expect(state.subscriptions[0].shipping_address_id).toBe("caddr_orig")
+      const activeItems = state.items.filter((i) => !i.deleted_at)
+      expect(activeItems).toHaveLength(1)
+      expect(activeItems[0].id).toBe("subitem_orig")
+      expect(activeItems[0].variant_id).toBe("var_1")
+    })
+
+    it("rejects override_unit_price for customer actors on create and update, and rejects override_unit_price on non-fixed_override plans", async () => {
+      const { container } = createLifecycleHarness({
+        plans: [
+          makePlan({
+            id: "plan_catalog",
+            code: "catalog_plan",
+            pricing_mode: PricingMode.CATALOG,
+          }),
+          makePlan({
+            id: "plan_fixed",
+            code: "fixed_plan",
+            pricing_mode: PricingMode.FIXED_OVERRIDE,
+          }),
+        ],
+        productConfigs: [
+          makeProductConfig({
+            id: "psc_1",
+            product_id: "prod_1",
+            plans: ["plan_catalog", "plan_fixed"],
+          }),
+        ],
+        subscriptions: [
+          makeSubscription({
+            id: "sub_fixed",
+            customer_id: "cust_1",
+            plan_id: "plan_fixed",
+          }),
+        ],
+        items: [
+          makeSubItem({
+            id: "subitem_fixed",
+            subscription_id: "sub_fixed",
+            variant_id: "var_1",
+          }),
+        ],
+      })
+
+      // Customer actor passing override_unit_price on create -> NOT_ALLOWED
+      await expect(
+        createSubscriptionsWorkflow(container).run({
+          input: {
+            customer_id: "cust_1",
+            created_by_actor_type: ActorType.CUSTOMER,
+            created_by_actor_id: "cust_1",
+            region_id: "reg_1",
+            sales_channel_id: "sc_1",
+            start_mode: StartMode.SCHEDULED,
+            items: [
+              {
+                variant_id: "var_1",
+                quantity: 1,
+                plan_id: "plan_fixed",
+                override_unit_price: 0,
+              },
+            ],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+      })
+
+      // Customer actor passing override_unit_price on update -> NOT_ALLOWED
+      await expect(
+        updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_fixed",
+            customer_id: "cust_1",
+            actor_type: ActorType.CUSTOMER,
+            items: [
+              {
+                variant_id: "var_2",
+                quantity: 1,
+                override_unit_price: 0,
+              },
+            ],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+      })
+
+      // Admin passing override_unit_price on non-fixed_override plan -> INVALID_DATA
+      await expect(
+        createSubscriptionsWorkflow(container).run({
+          input: {
+            customer_id: "cust_1",
+            created_by_actor_type: ActorType.ADMIN,
+            created_by_actor_id: "admin_1",
+            region_id: "reg_1",
+            sales_channel_id: "sc_1",
+            start_mode: StartMode.SCHEDULED,
+            items: [
+              {
+                variant_id: "var_1",
+                quantity: 1,
+                plan_id: "plan_catalog",
+                override_unit_price: 10,
+              },
+            ],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+      })
+
+      // Admin passing override_unit_price on fixed_override plan -> succeeds
+      const adminCreate = await createSubscriptionsWorkflow(container).run({
+        input: {
+          customer_id: "cust_1",
+          created_by_actor_type: ActorType.ADMIN,
+          created_by_actor_id: "admin_1",
+          region_id: "reg_1",
+          sales_channel_id: "sc_1",
+          start_mode: StartMode.SCHEDULED,
+          items: [
+            {
+              variant_id: "var_1",
+              quantity: 1,
+              plan_id: "plan_fixed",
+              override_unit_price: 25,
+            },
+          ],
+        },
+      })
+      expect(adminCreate.result.subscriptions).toHaveLength(1)
+    })
+
+    it("cancels pending retries after subscription update in transitionStatusStep and reverts subscription if retry update fails", async () => {
+      const { container, state, subscriptionModuleService } =
+        createLifecycleHarness({
+          subscriptions: [
+            makeSubscription({
+              id: "sub_retry_revert",
+              status: SubscriptionStatus.ON_HOLD,
+              next_billing_at: null,
+              payment_retry_at: new Date(Date.now() + 3_600_000),
+            }),
+          ],
+          retries: [
+            {
+              id: "retry_pending_1",
+              subscription_id: "sub_retry_revert",
+              status: RetryStatus.PENDING,
+            },
+          ],
+        })
+
+      subscriptionModuleService.updateSubscriptionPaymentRetries = jest
+        .fn()
+        .mockRejectedValueOnce(new Error("Simulated retry update failure"))
+
+      await expect(
+        transitionSubscriptionStatusWorkflow(container).run({
+          input: {
+            subscription_id: "sub_retry_revert",
+            action: "cancel",
+          },
+        })
+      ).rejects.toMatchObject({
+        message: expect.stringContaining("Simulated retry update failure"),
+      })
+
+      expect(state.subscriptions[0].status).toBe(SubscriptionStatus.ON_HOLD)
+      expect(state.subscriptions[0].payment_retry_at).not.toBeNull()
+      expect(state.retries[0].status).toBe(RetryStatus.PENDING)
     })
   })
 })

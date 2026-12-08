@@ -87,14 +87,44 @@ async function cancelPendingRetriesForSubscription(
   })
   if (pendingRetries.length > 0) {
     await service.updateSubscriptionPaymentRetries(
-      pendingRetries.map((r) => {
-        canceledRetryIds.push(r.id)
-        return {
-          id: r.id,
-          status: RetryStatus.CANCELED,
-        }
-      })
+      pendingRetries.map((r) => ({
+        id: r.id,
+        status: RetryStatus.CANCELED,
+      }))
     )
+    for (const r of pendingRetries) {
+      canceledRetryIds.push(r.id)
+    }
+  }
+}
+
+async function revertTransitionMutations(
+  subscriptionModuleService: SubscriptionModuleService,
+  compData: TransitionCompensationData
+): Promise<void> {
+  await subscriptionModuleService
+    .updateSubscriptions({
+      ...compData.previous_subscription,
+      next_billing_at: toDateOrNull(
+        compData.previous_subscription.next_billing_at
+      ),
+      payment_retry_at: toDateOrNull(
+        compData.previous_subscription.payment_retry_at
+      ),
+      end_at: toDateOrNull(compData.previous_subscription.end_at),
+      canceled_at: toDateOrNull(compData.previous_subscription.canceled_at),
+    })
+    .catch(() => void 0)
+
+  if (compData.canceled_retry_ids.length > 0) {
+    await subscriptionModuleService
+      .updateSubscriptionPaymentRetries(
+        compData.canceled_retry_ids.map((id) => ({
+          id,
+          status: RetryStatus.PENDING,
+        }))
+      )
+      .catch(() => void 0)
   }
 }
 
@@ -148,6 +178,7 @@ export const transitionStatusStep = createStep(
     }
 
     let updatePatch: Record<string, unknown> = { id: subscription.id }
+    let shouldCancelPendingRetries = false
     const canceledRetryIds: string[] = []
 
     if (action === "pause") {
@@ -251,11 +282,7 @@ export const transitionStatusStep = createStep(
         }
       }
 
-      await cancelPendingRetriesForSubscription(
-        subscriptionModuleService,
-        subscription.id,
-        canceledRetryIds
-      )
+      shouldCancelPendingRetries = true
     } else if (action === "cancel") {
       if (
         previousStatus === SubscriptionStatus.CANCELED ||
@@ -299,12 +326,7 @@ export const transitionStatusStep = createStep(
           payment_retry_at: null,
           canceled_at: now,
         }
-
-        await cancelPendingRetriesForSubscription(
-          subscriptionModuleService,
-          subscription.id,
-          canceledRetryIds
-        )
+        shouldCancelPendingRetries = true
       }
     } else if (action === "skip_cycle") {
       if (previousStatus !== SubscriptionStatus.ACTIVE) {
@@ -359,6 +381,23 @@ export const transitionStatusStep = createStep(
     const updatedSubscription = (
       Array.isArray(updatedRaw) ? updatedRaw[0] : updatedRaw
     ) as SubscriptionDTO
+
+    if (shouldCancelPendingRetries) {
+      try {
+        await cancelPendingRetriesForSubscription(
+          subscriptionModuleService,
+          subscription.id,
+          canceledRetryIds
+        )
+      } catch (err) {
+        await revertTransitionMutations(subscriptionModuleService, {
+          previous_subscription: previousSnapshot,
+          canceled_retry_ids: canceledRetryIds,
+        })
+        throw err
+      }
+    }
+
     const newStatus = updatedSubscription.status as SubscriptionStatus
 
     return new StepResponse(
@@ -384,30 +423,6 @@ export const transitionStatusStep = createStep(
     const subscriptionModuleService = container.resolve(
       SUBSCRIPTION_MODULE
     ) as SubscriptionModuleService
-
-    await subscriptionModuleService
-      .updateSubscriptions({
-        ...compData.previous_subscription,
-        next_billing_at: toDateOrNull(
-          compData.previous_subscription.next_billing_at
-        ),
-        payment_retry_at: toDateOrNull(
-          compData.previous_subscription.payment_retry_at
-        ),
-        end_at: toDateOrNull(compData.previous_subscription.end_at),
-        canceled_at: toDateOrNull(compData.previous_subscription.canceled_at),
-      })
-      .catch(() => void 0)
-
-    if (compData.canceled_retry_ids.length > 0) {
-      await subscriptionModuleService
-        .updateSubscriptionPaymentRetries(
-          compData.canceled_retry_ids.map((id) => ({
-            id,
-            status: RetryStatus.PENDING,
-          }))
-        )
-        .catch(() => void 0)
-    }
+    await revertTransitionMutations(subscriptionModuleService, compData)
   }
 )

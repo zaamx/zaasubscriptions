@@ -32,7 +32,9 @@ import {
 } from "../../modules/subscription/utils/calendar"
 import { getSubscriptionPluginOptions } from "../../modules/subscription/utils/plugin-options"
 import {
+  ACTOR_TYPES,
   type ItemToValidate,
+  assertEnum,
   assertOptionalBillingMode,
   assertPlainObjectOrNull,
   assertRequiredString,
@@ -108,6 +110,46 @@ function toDateOrNull(value: Date | string | null | undefined): Date | null {
   }
   const date = value instanceof Date ? new Date(value.getTime()) : new Date(value)
   return Number.isNaN(date.getTime()) ? null : date
+}
+
+async function revertUpdateMutations(
+  subscriptionModuleService: SubscriptionModuleService,
+  compData: UpdateSubscriptionCompensationData
+): Promise<void> {
+  if (
+    compData.new_item_ids.length > 0 &&
+    typeof subscriptionModuleService.deleteSubscriptionItems === "function"
+  ) {
+    await subscriptionModuleService
+      .deleteSubscriptionItems(compData.new_item_ids)
+      .catch(() => void 0)
+  }
+  if (
+    compData.old_item_ids.length > 0 &&
+    typeof subscriptionModuleService.restoreSubscriptionItems === "function"
+  ) {
+    await subscriptionModuleService
+      .restoreSubscriptionItems(compData.old_item_ids)
+      .catch(() => void 0)
+  }
+  if (Object.keys(compData.previous_subscription).length > 1) {
+    const restorePatch: Record<string, unknown> = {
+      ...compData.previous_subscription,
+    }
+    if ("next_billing_at" in restorePatch) {
+      restorePatch.next_billing_at = toDateOrNull(
+        restorePatch.next_billing_at as Date | string | null | undefined
+      )
+    }
+    if ("end_at" in restorePatch) {
+      restorePatch.end_at = toDateOrNull(
+        restorePatch.end_at as Date | string | null | undefined
+      )
+    }
+    await subscriptionModuleService
+      .updateSubscriptions(restorePatch)
+      .catch(() => void 0)
+  }
 }
 
 export const prepareSubscriptionUpdateStep = createStep(
@@ -209,6 +251,12 @@ export const prepareSubscriptionUpdateStep = createStep(
       )
     }
 
+    const effectiveActorType = input.actor_type
+      ? assertEnum<ActorType>(input.actor_type, ACTOR_TYPES, "actor_type")
+      : input.customer_id !== undefined && input.customer_id !== null
+        ? ActorType.CUSTOMER
+        : ActorType.ADMIN
+
     const hasPlanInput = input.plan_id !== undefined
     const hasItemsInput = input.items !== undefined
     const shouldValidateItems = hasPlanInput || hasItemsInput
@@ -286,6 +334,8 @@ export const prepareSubscriptionUpdateStep = createStep(
           subscriptionModuleService,
           query,
           items: itemsToValidate,
+          actorType: effectiveActorType,
+          enforceOverridePricePolicy: hasItemsInput,
         })
         targetPlan = validated.plansById[targetPlanId]
         if (hasItemsInput) {
@@ -295,7 +345,9 @@ export const prepareSubscriptionUpdateStep = createStep(
         const effectiveRegionId = String(
           fieldUpdates.region_id ?? subscription.region_id ?? ""
         )
-        const effectiveCustomerId = String(subscription.customer_id ?? "")
+        const effectiveCustomerId = String(
+          ownership.customer_id ?? subscription.customer_id ?? ""
+        )
 
         hookInput = {
           items: validated.normalizedItems,
@@ -410,46 +462,62 @@ export const applySubscriptionUpdateStep = createStep(
       previousSnapshot[key] = (subscription as Record<string, unknown>)[key] ?? null
     }
 
+    let subscriptionUpdated = false
     const oldItemIds: string[] = []
     const newItemIds: string[] = []
 
-    if (Object.keys(prepared.field_updates).length > 0) {
-      await subscriptionModuleService.updateSubscriptions({
-        id: subscription.id,
-        ...prepared.field_updates,
+    try {
+      if (Object.keys(prepared.field_updates).length > 0) {
+        await subscriptionModuleService.updateSubscriptions({
+          id: subscription.id,
+          ...prepared.field_updates,
+        })
+        subscriptionUpdated = true
+      }
+
+      if (newItems && newItems.length > 0) {
+        const candidateOldIds = existingItems
+          .map((oldItem) => oldItem?.id)
+          .filter((id): id is string => Boolean(id))
+
+        if (candidateOldIds.length > 0) {
+          await subscriptionModuleService.softDeleteSubscriptionItems(
+            candidateOldIds
+          )
+          oldItemIds.push(...candidateOldIds)
+        }
+
+        const createdRaw =
+          await subscriptionModuleService.createSubscriptionItems(
+            newItems.map((item) => ({
+              subscription_id: subscription.id,
+              product_id: item.product_id,
+              variant_id: item.variant_id,
+              quantity: item.quantity,
+              item_type: item.item_type,
+              item_config: item.item_config ?? null,
+              override_unit_price: item.override_unit_price ?? null,
+              metadata: item.metadata ?? null,
+            }))
+          )
+        const createdList = (
+          Array.isArray(createdRaw) ? createdRaw : [createdRaw]
+        ) as SubscriptionItemDTO[]
+        for (const createdItem of createdList) {
+          if (createdItem?.id) {
+            newItemIds.push(createdItem.id)
+          }
+        }
+      }
+    } catch (err) {
+      await revertUpdateMutations(subscriptionModuleService, {
+        previous_subscription: subscriptionUpdated
+          ? previousSnapshot
+          : { id: subscription.id },
+        old_item_ids: oldItemIds,
+        new_item_ids: newItemIds,
       })
-    }
-
-    if (newItems && newItems.length > 0) {
-      for (const oldItem of existingItems) {
-        if (oldItem?.id) {
-          oldItemIds.push(oldItem.id)
-        }
-      }
-      if (oldItemIds.length > 0) {
-        await subscriptionModuleService.softDeleteSubscriptionItems(oldItemIds)
-      }
-
-      const createdRaw = await subscriptionModuleService.createSubscriptionItems(
-        newItems.map((item) => ({
-          subscription_id: subscription.id,
-          product_id: item.product_id,
-          variant_id: item.variant_id,
-          quantity: item.quantity,
-          item_type: item.item_type,
-          item_config: item.item_config ?? null,
-          override_unit_price: item.override_unit_price ?? null,
-          metadata: item.metadata ?? null,
-        }))
-      )
-      const createdList = (
-        Array.isArray(createdRaw) ? createdRaw : [createdRaw]
-      ) as SubscriptionItemDTO[]
-      for (const createdItem of createdList) {
-        if (createdItem?.id) {
-          newItemIds.push(createdItem.id)
-        }
-      }
+      throw err
     }
 
     const hydrated = (await subscriptionModuleService.retrieveSubscription(
@@ -473,41 +541,7 @@ export const applySubscriptionUpdateStep = createStep(
     const subscriptionModuleService = container.resolve(
       SUBSCRIPTION_MODULE
     ) as SubscriptionModuleService
-
-    if (
-      compData.new_item_ids.length > 0 &&
-      typeof subscriptionModuleService.deleteSubscriptionItems === "function"
-    ) {
-      await subscriptionModuleService
-        .deleteSubscriptionItems(compData.new_item_ids)
-        .catch(() => void 0)
-    }
-    if (
-      compData.old_item_ids.length > 0 &&
-      typeof subscriptionModuleService.restoreSubscriptionItems === "function"
-    ) {
-      await subscriptionModuleService
-        .restoreSubscriptionItems(compData.old_item_ids)
-        .catch(() => void 0)
-    }
-    if (Object.keys(compData.previous_subscription).length > 1) {
-      const restorePatch: Record<string, unknown> = {
-        ...compData.previous_subscription,
-      }
-      if ("next_billing_at" in restorePatch) {
-        restorePatch.next_billing_at = toDateOrNull(
-          restorePatch.next_billing_at as Date | string | null | undefined
-        )
-      }
-      if ("end_at" in restorePatch) {
-        restorePatch.end_at = toDateOrNull(
-          restorePatch.end_at as Date | string | null | undefined
-        )
-      }
-      await subscriptionModuleService
-        .updateSubscriptions(restorePatch)
-        .catch(() => void 0)
-    }
+    await revertUpdateMutations(subscriptionModuleService, compData)
   }
 )
 
