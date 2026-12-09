@@ -1,6 +1,6 @@
 {
   "name": "@zaamx/medusa-subscriptions",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Business-agnostic subscriptions plugin for MedusaJS v2",
   "author": "Zaa (https://zaa.mx)",
   "license": "MIT",
