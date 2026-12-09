@@ -184,7 +184,7 @@ export const transitionStatusStep = createStep(
     if (action === "pause") {
       if (previousStatus !== SubscriptionStatus.ACTIVE) {
         throw new MedusaError(
-          MedusaError.Types.UNEXPECTED_STATE,
+          MedusaError.Types.NOT_ALLOWED,
           `Cannot pause subscription "${subscription.id}" in status "${previousStatus}"`
         )
       }
@@ -213,7 +213,7 @@ export const transitionStatusStep = createStep(
         previousStatus !== SubscriptionStatus.PENDING_CANCEL
       ) {
         throw new MedusaError(
-          MedusaError.Types.UNEXPECTED_STATE,
+          MedusaError.Types.NOT_ALLOWED,
           `Cannot resume subscription "${subscription.id}" from status "${previousStatus}"`
         )
       }
@@ -222,7 +222,7 @@ export const transitionStatusStep = createStep(
       if (previousStatus === SubscriptionStatus.PENDING_CANCEL) {
         if (!currentEndAt || currentEndAt.getTime() <= now.getTime()) {
           throw new MedusaError(
-            MedusaError.Types.UNEXPECTED_STATE,
+            MedusaError.Types.NOT_ALLOWED,
             `Cannot resume subscription "${subscription.id}": period end_at has already passed`
           )
         }
@@ -252,7 +252,7 @@ export const transitionStatusStep = createStep(
       } else {
         if (currentEndAt && currentEndAt.getTime() <= now.getTime()) {
           throw new MedusaError(
-            MedusaError.Types.UNEXPECTED_STATE,
+            MedusaError.Types.NOT_ALLOWED,
             `Cannot resume subscription "${subscription.id}": end_at has already passed`
           )
         }
@@ -289,7 +289,7 @@ export const transitionStatusStep = createStep(
         previousStatus === SubscriptionStatus.EXPIRED
       ) {
         throw new MedusaError(
-          MedusaError.Types.UNEXPECTED_STATE,
+          MedusaError.Types.NOT_ALLOWED,
           `Cannot cancel subscription "${subscription.id}" because it is already "${previousStatus}"`
         )
       }
@@ -298,7 +298,7 @@ export const transitionStatusStep = createStep(
         input.cancel_at_period_end === true
       ) {
         throw new MedusaError(
-          MedusaError.Types.UNEXPECTED_STATE,
+          MedusaError.Types.NOT_ALLOWED,
           `Subscription "${subscription.id}" is already pending cancellation`
         )
       }
@@ -331,7 +331,7 @@ export const transitionStatusStep = createStep(
     } else if (action === "skip_cycle") {
       if (previousStatus !== SubscriptionStatus.ACTIVE) {
         throw new MedusaError(
-          MedusaError.Types.UNEXPECTED_STATE,
+          MedusaError.Types.NOT_ALLOWED,
           `Cannot skip cycle for subscription "${subscription.id}" in status "${previousStatus}"`
         )
       }

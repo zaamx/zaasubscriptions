@@ -1850,7 +1850,7 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
           })
         ).rejects.toMatchObject({
           __isMedusaError: true,
-          type: MedusaError.Types.UNEXPECTED_STATE,
+          type: MedusaError.Types.NOT_ALLOWED,
         })
       }
     })
@@ -1890,7 +1890,7 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
         })
       ).rejects.toMatchObject({
         __isMedusaError: true,
-        type: MedusaError.Types.UNEXPECTED_STATE,
+        type: MedusaError.Types.NOT_ALLOWED,
       })
 
       await expect(
@@ -1899,7 +1899,7 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
         })
       ).rejects.toMatchObject({
         __isMedusaError: true,
-        type: MedusaError.Types.UNEXPECTED_STATE,
+        type: MedusaError.Types.NOT_ALLOWED,
       })
     })
 

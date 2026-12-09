@@ -166,7 +166,7 @@ export const prepareSubscriptionUpdateStep = createStep(
 
     if (TERMINAL_STATUSES.has(subscription.status)) {
       throw new MedusaError(
-        MedusaError.Types.UNEXPECTED_STATE,
+        MedusaError.Types.NOT_ALLOWED,
         `Cannot update subscription "${subscription.id}" in status "${subscription.status}"`
       )
     }
