@@ -9,6 +9,7 @@ import type {
 import { Modules, OrderStatus } from "@medusajs/framework/utils"
 import { StepResponse, createStep } from "@medusajs/framework/workflows-sdk"
 import { convertDraftOrderWorkflow } from "@medusajs/medusa/core-flows"
+import { buildOffSessionPaymentSessionPayload } from "../../../providers/payment"
 import { fetchOrderById } from "./order-fields"
 
 export type ChargeAndConvertDraftInput = {
@@ -23,6 +24,9 @@ export type ChargeAndConvertDraftInput = {
   payment_method_id: string
   customer: PaymentCustomerDTO
   account_holder: PaymentAccountHolderDTO
+  session_data?: Record<string, unknown> | null
+  extra_session_context?: Record<string, unknown> | null
+  extra_authorize_context?: Record<string, unknown> | null
 }
 
 export type ChargeAndConvertDraftOutput = {
@@ -102,9 +106,18 @@ async function reversePayment(
   await paymentModule.cancelPayment(paymentId)
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false
+  }
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
 /**
  * Executes off-session `auto_charge`:
- * 1. Creates `PaymentSession` with `off_session: true, confirm: true, capture_method: "manual"` + `idempotency_key: cycle.id`
+ * 1. Creates `PaymentSession` with provider payload resolved via `session_data` (from hook/caller)
+ *    or the registered subscription payment adapter (`buildOffSessionPaymentSessionPayload`)
  * 2. Authorizes the payment session and inspects `captured_at` (for `capture: true` providers)
  * 3. Converts the draft order via `convertDraftOrderWorkflow` BEFORE manual capture
  * 4. Captures payment only if not already captured; refunds or cancels on any failure.
@@ -150,29 +163,45 @@ export const chargeAndConvertDraftStep = createStep(
         : 0
     const idempotencyKey = `${input.cycle_id}-attempt-${attemptNumber}`
 
+    const hasExplicitSessionData = isPlainObject(input.session_data)
+    const adapterPayload = hasExplicitSessionData
+      ? null
+      : buildOffSessionPaymentSessionPayload({
+          provider_id: input.provider_id,
+          payment_method_id: input.payment_method_id,
+          amount: input.amount,
+          currency_code: input.currency_code,
+          order_id: input.order_id,
+          payment_collection_id: input.payment_collection_id,
+          subscription_id: input.subscription_id,
+          cycle_id: input.cycle_id,
+          attempt_number: attemptNumber,
+          idempotency_key: idempotencyKey,
+          customer: input.customer,
+          account_holder: input.account_holder,
+        })
+
+    const sessionData: Record<string, unknown> = hasExplicitSessionData
+      ? (input.session_data as Record<string, unknown>)
+      : adapterPayload!.data
+
+    const extraSessionContext = isPlainObject(input.extra_session_context)
+      ? input.extra_session_context
+      : adapterPayload?.context
+
+    const extraAuthorizeContext = isPlainObject(input.extra_authorize_context)
+      ? input.extra_authorize_context
+      : adapterPayload?.authorize_context
+
     const session = await paymentModule.createPaymentSession(
       input.payment_collection_id,
       {
         provider_id: input.provider_id,
         currency_code: input.currency_code,
         amount: input.amount,
-        data: {
-          off_session: true,
-          confirm: true,
-          capture_method: "manual",
-          automatic_payment_methods: {
-            enabled: true,
-            allow_redirects: "never",
-          },
-          payment_method: input.payment_method_id,
-          idempotency_key: idempotencyKey,
-          metadata: {
-            idempotency_key: idempotencyKey,
-            subscription_id: input.subscription_id,
-            subscription_cycle_id: input.cycle_id,
-          },
-        },
+        data: sessionData,
         context: {
+          ...(extraSessionContext ?? {}),
           idempotency_key: idempotencyKey,
           customer: input.customer,
           account_holder: input.account_holder,
@@ -188,6 +217,7 @@ export const chargeAndConvertDraftStep = createStep(
     let authorizedPayment: PaymentDTO
     try {
       authorizedPayment = await paymentModule.authorizePaymentSession(session.id, {
+        ...(extraAuthorizeContext ?? {}),
         idempotency_key: `${idempotencyKey}:auth`,
         customer: input.customer,
         account_holder: input.account_holder,

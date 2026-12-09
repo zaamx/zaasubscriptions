@@ -190,17 +190,33 @@ jest.mock("@medusajs/medusa/core-flows", () => {
 })
 
 import * as workflowsBarrel from "../../index"
+import {
+  clearCustomSubscriptionPaymentAdapters,
+  registerSubscriptionPaymentAdapter,
+} from "../../../providers/payment"
 import { convertSubscriptionDraftWorkflow } from "../convert-subscription-draft"
 import { generateSubscriptionDraftWorkflow } from "../generate-subscription-draft"
 import { handleBillingFailureWorkflow } from "../handle-billing-failure"
 
 let generateBeforeConvertHookImpl: ((payload: any) => Promise<any>) | null = null
 let convertBeforeConvertHookImpl: ((payload: any) => Promise<any>) | null = null
+let resolveOffSessionPaymentDataHookImpl:
+  | ((payload: any) => Promise<any>)
+  | null = null
 
 generateSubscriptionDraftWorkflow.hooks.beforeSubscriptionDraftConvert(
   async (payload) => {
     if (generateBeforeConvertHookImpl) {
       return await generateBeforeConvertHookImpl(payload)
+    }
+    return new StepResponse(undefined)
+  }
+)
+
+generateSubscriptionDraftWorkflow.hooks.resolveOffSessionPaymentData(
+  async (payload) => {
+    if (resolveOffSessionPaymentDataHookImpl) {
+      return await resolveOffSessionPaymentDataHookImpl(payload)
     }
     return new StepResponse(undefined)
   }
@@ -906,6 +922,8 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
   afterEach(() => {
     generateBeforeConvertHookImpl = null
     convertBeforeConvertHookImpl = null
+    resolveOffSessionPaymentDataHookImpl = null
+    clearCustomSubscriptionPaymentAdapters()
   })
 
   describe("Idempotency & Race Conditions (Review Focus #2)", () => {
@@ -2322,6 +2340,360 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
       expect(mockOrderStore.convertDraftOrderCalls).toHaveLength(0)
       expect(mockOrderStore.orders[0].status).toBe(OrderStatus.DRAFT)
       expect(mockOrderStore.orders[0].is_draft_order).toBe(true)
+    })
+  })
+
+  describe("Payment Provider Adapters & resolveOffSessionPaymentData Hook", () => {
+    it("uses the built-in Stripe adapter automatically for pp_stripe_stripe", async () => {
+      const { container, paymentModuleService } = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_stripe_auto",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const { result } = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(result.cycle.status).toBe(CycleStatus.PAID)
+      expect(paymentModuleService.createPaymentSession).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          provider_id: "pp_stripe_stripe",
+          data: {
+            off_session: true,
+            confirm: true,
+            capture_method: "manual",
+            automatic_payment_methods: {
+              enabled: true,
+              allow_redirects: "never",
+            },
+            payment_method: "pm_stripe_auto",
+            idempotency_key: `${result.cycle.id}-attempt-0`,
+            metadata: {
+              idempotency_key: `${result.cycle.id}-attempt-0`,
+              subscription_id: "sub_1",
+              subscription_cycle_id: result.cycle.id,
+            },
+          },
+        })
+      )
+    })
+
+    it("uses the generic default adapter for non-Stripe providers without leaking Stripe keys", async () => {
+      const { container, paymentModuleService } = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        customers: [
+          {
+            id: "cust_1",
+            email: "alice@example.com",
+            first_name: "Alice",
+            last_name: "Smith",
+            phone: "555-0100",
+            company_name: null,
+            groups: [],
+            addresses: [],
+            account_holders: [
+              {
+                id: "ah_custom",
+                provider_id: "pp_custom_gateway",
+                data: { id: "cust_gw_77" },
+                deleted_at: null,
+              },
+            ],
+          },
+        ],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_custom_gateway",
+            payment_method_id: "tok_custom_42",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const { result } = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(result.cycle.status).toBe(CycleStatus.PAID)
+      const [, sessionPayload] =
+        paymentModuleService.createPaymentSession.mock.calls[0]
+      expect(sessionPayload.provider_id).toBe("pp_custom_gateway")
+      expect(sessionPayload.data).toEqual({
+        off_session: true,
+        confirm: true,
+        payment_method: "tok_custom_42",
+        idempotency_key: `${result.cycle.id}-attempt-0`,
+        metadata: {
+          idempotency_key: `${result.cycle.id}-attempt-0`,
+          subscription_id: "sub_1",
+          subscription_cycle_id: result.cycle.id,
+        },
+      })
+      expect(sessionPayload.data.capture_method).toBeUndefined()
+      expect(sessionPayload.data.automatic_payment_methods).toBeUndefined()
+    })
+
+    it("uses a custom registered adapter via registerSubscriptionPaymentAdapter for provider-specific payload and context", async () => {
+      registerSubscriptionPaymentAdapter({
+        id: "mercadopago-mx",
+        matches: (providerId) =>
+          providerId.toLowerCase().startsWith("pp_mercadopago"),
+        buildOffSessionSessionPayload: (ctx) => ({
+          data: {
+            token: ctx.payment_method_id,
+            installments: 1,
+            external_reference: ctx.cycle_id,
+            idempotency_key: ctx.idempotency_key,
+          },
+          context: {
+            mp_region: "MX",
+          },
+          authorize_context: {
+            mp_capture_mode: "deferred",
+          },
+        }),
+      })
+
+      const { container, paymentModuleService } = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        customers: [
+          {
+            id: "cust_1",
+            email: "alice@example.com",
+            first_name: "Alice",
+            last_name: "Smith",
+            phone: "555-0100",
+            company_name: null,
+            groups: [],
+            addresses: [],
+            account_holders: [
+              {
+                id: "ah_mp",
+                provider_id: "pp_mercadopago_mx",
+                data: { id: "mp_cust_555" },
+                deleted_at: null,
+              },
+            ],
+          },
+        ],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_mercadopago_mx",
+            payment_method_id: "mp_card_token_99",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const { result } = await generateSubscriptionDraftWorkflow(container).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(result.cycle.status).toBe(CycleStatus.PAID)
+      expect(paymentModuleService.createPaymentSession).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          provider_id: "pp_mercadopago_mx",
+          data: {
+            token: "mp_card_token_99",
+            installments: 1,
+            external_reference: result.cycle.id,
+            idempotency_key: `${result.cycle.id}-attempt-0`,
+          },
+          context: expect.objectContaining({
+            mp_region: "MX",
+            idempotency_key: `${result.cycle.id}-attempt-0`,
+            account_holder: { data: { id: "mp_cust_555" } },
+          }),
+        })
+      )
+      expect(paymentModuleService.authorizePaymentSession).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          mp_capture_mode: "deferred",
+          idempotency_key: `${result.cycle.id}-attempt-0:auth`,
+          account_holder: { data: { id: "mp_cust_555" } },
+        })
+      )
+    })
+
+    it("allows resolveOffSessionPaymentData hook to override adapter payload and falls back cleanly when returning undefined", async () => {
+      const hookInputs: any[] = []
+
+      // 1. Hook overrides built-in Stripe adapter payload with structured { data, context, authorize_context }
+      resolveOffSessionPaymentDataHookImpl = async (payload) => {
+        hookInputs.push(payload)
+        return new StepResponse({
+          data: {
+            ...payload.default_data,
+            statement_descriptor_suffix: "SUBS_VIP",
+            capture_method: "automatic",
+          },
+          context: {
+            hook_session_tag: "override-1",
+          },
+          authorize_context: {
+            hook_auth_tag: "auth-override-1",
+          },
+        })
+      }
+
+      const overrideHarness = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_stripe_stripe",
+            payment_method_id: "pm_card_visa",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const overrideRun = await generateSubscriptionDraftWorkflow(
+        overrideHarness.container
+      ).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(overrideRun.result.cycle.status).toBe(CycleStatus.PAID)
+      expect(hookInputs).toHaveLength(1)
+      expect(hookInputs[0]).toMatchObject({
+        provider_id: "pp_stripe_stripe",
+        payment_method_id: "pm_card_visa",
+        adapter_id: "stripe",
+        attempt_number: 0,
+        idempotency_key: `${overrideRun.result.cycle.id}-attempt-0`,
+        default_data: expect.objectContaining({
+          capture_method: "manual",
+          off_session: true,
+          confirm: true,
+        }),
+      })
+      expect(
+        overrideHarness.paymentModuleService.createPaymentSession
+      ).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          provider_id: "pp_stripe_stripe",
+          data: expect.objectContaining({
+            capture_method: "automatic",
+            statement_descriptor_suffix: "SUBS_VIP",
+          }),
+          context: expect.objectContaining({
+            hook_session_tag: "override-1",
+            idempotency_key: `${overrideRun.result.cycle.id}-attempt-0`,
+          }),
+        })
+      )
+      expect(
+        overrideHarness.paymentModuleService.authorizePaymentSession
+      ).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          hook_auth_tag: "auth-override-1",
+          idempotency_key: `${overrideRun.result.cycle.id}-attempt-0:auth`,
+        })
+      )
+
+      // 2. Hook returning StepResponse(undefined) falls back cleanly to registered/built-in adapter
+      registerSubscriptionPaymentAdapter({
+        id: "mercadopago-mx",
+        matches: (id) => id === "pp_mercadopago_mx",
+        buildOffSessionSessionPayload: (ctx) => ({
+          token: ctx.payment_method_id,
+          installments: 1,
+        }),
+      })
+
+      resolveOffSessionPaymentDataHookImpl = async (payload) => {
+        hookInputs.push(payload)
+        return new StepResponse(undefined)
+      }
+
+      const fallbackHarness = createBillingHarness({
+        pluginOptions: { auto_billing_enabled: true },
+        plans: [makePlan({ default_billing_mode: BillingMode.AUTO_CHARGE })],
+        customers: [
+          {
+            id: "cust_1",
+            email: "alice@example.com",
+            first_name: "Alice",
+            last_name: "Smith",
+            phone: "555-0100",
+            company_name: null,
+            groups: [],
+            addresses: [],
+            account_holders: [
+              {
+                id: "ah_mp",
+                provider_id: "pp_mercadopago_mx",
+                data: { id: "mp_cust_555" },
+                deleted_at: null,
+              },
+            ],
+          },
+        ],
+        subscriptions: [
+          makeSubscription({
+            billing_mode: BillingMode.AUTO_CHARGE,
+            payment_provider_id: "pp_mercadopago_mx",
+            payment_method_id: "mp_tok_fallback",
+          }),
+        ],
+        items: [makeSubItem()],
+      })
+
+      const fallbackRun = await generateSubscriptionDraftWorkflow(
+        fallbackHarness.container
+      ).run({
+        input: {
+          subscription_id: "sub_1",
+          trigger: "scheduled",
+        },
+      })
+
+      expect(fallbackRun.result.cycle.status).toBe(CycleStatus.PAID)
+      expect(hookInputs).toHaveLength(2)
+      expect(hookInputs[1].adapter_id).toBe("mercadopago-mx")
+      expect(
+        fallbackHarness.paymentModuleService.createPaymentSession
+      ).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          provider_id: "pp_mercadopago_mx",
+          data: {
+            token: "mp_tok_fallback",
+            installments: 1,
+          },
+        })
+      )
     })
   })
 })

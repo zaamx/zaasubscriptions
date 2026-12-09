@@ -21,9 +21,15 @@ import {
   type ExpandSubscriptionDraftItemsHookInput,
   type ExpandedDraftOrderItem,
   type ResolveNextBillingDateHookInput,
+  type ResolveOffSessionPaymentDataHookInput,
   type SubscriptionCycleDTO,
   SubscriptionWorkflowEvents,
 } from "../../modules/subscription/types"
+import {
+  type OffSessionPaymentSessionPayload,
+  buildOffSessionPaymentSessionPayload,
+  normalizeOffSessionHookResult,
+} from "../../providers/payment"
 import {
   type BillingTrigger,
   acquireSubscriptionCycleStep,
@@ -259,13 +265,12 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
       )
       const paymentMethod = resolveCustomerPaymentMethodStep(paymentMethodInput)
 
-      const chargeInput = transform(
+      const defaultPaymentPayload = transform(
         {
           acquired,
           draftResult,
           paymentCollections,
           paymentMethod,
-          beforeConvertResult: beforeSubscriptionDraftConvert.getResult(),
         },
         ({ acquired, draftResult, paymentCollections, paymentMethod }) => {
           const cycleMeta = acquired.cycle.metadata as Record<
@@ -276,24 +281,113 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
             typeof cycleMeta?.retry_attempt === "number"
               ? cycleMeta.retry_attempt
               : 0
+          const idempotencyKey = `${acquired.cycle.id}-attempt-${attemptNumber}`
+          const resolved = buildOffSessionPaymentSessionPayload({
+            provider_id: paymentMethod.provider_id,
+            payment_method_id: paymentMethod.payment_method_id,
+            amount: draftResult!.amount,
+            currency_code: draftResult!.currency_code,
+            order_id: draftResult!.draft_order.id,
+            payment_collection_id: paymentCollections![0].id,
+            subscription_id: acquired.subscription.id,
+            cycle_id: acquired.cycle.id,
+            attempt_number: attemptNumber,
+            idempotency_key: idempotencyKey,
+            customer: paymentMethod.customer,
+            account_holder: paymentMethod.account_holder,
+            subscription: acquired.subscription,
+            cycle: acquired.cycle,
+            draft_order: draftResult!.draft_order,
+          })
+          return {
+            attempt_number: attemptNumber,
+            idempotency_key: idempotencyKey,
+            resolved,
+          }
+        }
+      )
+
+      const resolvePaymentDataInput = transform(
+        {
+          acquired,
+          draftResult,
+          paymentMethod,
+          defaultPaymentPayload,
+        },
+        ({
+          acquired,
+          draftResult,
+          paymentMethod,
+          defaultPaymentPayload,
+        }): ResolveOffSessionPaymentDataHookInput => ({
+          subscription: acquired.subscription,
+          cycle: acquired.cycle,
+          draft_order: draftResult!.draft_order,
+          provider_id: paymentMethod.provider_id,
+          payment_method_id: paymentMethod.payment_method_id,
+          amount: draftResult!.amount,
+          currency_code: draftResult!.currency_code,
+          attempt_number: defaultPaymentPayload.attempt_number,
+          idempotency_key: defaultPaymentPayload.idempotency_key,
+          customer: paymentMethod.customer,
+          account_holder: paymentMethod.account_holder,
+          adapter_id: defaultPaymentPayload.resolved.adapter_id,
+          default_data: defaultPaymentPayload.resolved.data,
+        })
+      )
+
+      const resolveOffSessionPaymentData = createHook<
+        "resolveOffSessionPaymentData",
+        ResolveOffSessionPaymentDataHookInput,
+        OffSessionPaymentSessionPayload | Record<string, unknown> | undefined | void
+      >("resolveOffSessionPaymentData", resolvePaymentDataInput)
+
+      const chargeInput = transform(
+        {
+          acquired,
+          draftResult,
+          paymentCollections,
+          paymentMethod,
+          defaultPaymentPayload,
+          hookResult: resolveOffSessionPaymentData.getResult(),
+          beforeConvertResult: beforeSubscriptionDraftConvert.getResult(),
+        },
+        ({
+          acquired,
+          draftResult,
+          paymentCollections,
+          paymentMethod,
+          defaultPaymentPayload,
+          hookResult,
+        }) => {
+          const effectivePayload =
+            normalizeOffSessionHookResult(hookResult) ??
+            defaultPaymentPayload.resolved
+
           return {
             order_id: draftResult!.draft_order.id,
             payment_collection_id: paymentCollections![0].id,
             currency_code: draftResult!.currency_code,
             amount: draftResult!.amount,
             cycle_id: acquired.cycle.id,
-            attempt_number: attemptNumber,
+            attempt_number: defaultPaymentPayload.attempt_number,
             subscription_id: acquired.subscription.id,
             provider_id: paymentMethod.provider_id,
             payment_method_id: paymentMethod.payment_method_id,
             customer: paymentMethod.customer,
             account_holder: paymentMethod.account_holder,
+            session_data: effectivePayload.data,
+            extra_session_context: effectivePayload.context ?? null,
+            extra_authorize_context: effectivePayload.authorize_context ?? null,
           }
         }
       )
       return {
         result: chargeAndConvertDraftStep(chargeInput),
-        hooks: [beforeSubscriptionDraftConvert] as const,
+        hooks: [
+          beforeSubscriptionDraftConvert,
+          resolveOffSessionPaymentData,
+        ] as const,
       }
     })
 
@@ -386,6 +480,7 @@ export const generateSubscriptionDraftWorkflow = createWorkflow(
         afterDraftHookBox.hooks[0],
         resolveDateHookBox.hooks[0],
         autoChargeBox.hooks[0],
+        autoChargeBox.hooks[1],
       ] as const,
     })
   }

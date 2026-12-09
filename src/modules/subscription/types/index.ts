@@ -1,4 +1,9 @@
-import type { InferTypeOf } from "@medusajs/framework/types"
+import type {
+  InferTypeOf,
+  OrderDTO,
+  PaymentAccountHolderDTO,
+  PaymentCustomerDTO,
+} from "@medusajs/framework/types"
 import type ProductSubscriptionConfig from "../models/product-subscription-config"
 import type Subscription from "../models/subscription"
 import type SubscriptionCycle from "../models/subscription-cycle"
@@ -184,6 +189,22 @@ export type ResolveNextBillingDateHookInput = {
   subscription: SubscriptionDTO
   plan: SubscriptionPlanDTO
   base_date: Date
+}
+
+export type ResolveOffSessionPaymentDataHookInput = {
+  subscription: SubscriptionDTO
+  cycle: SubscriptionCycleDTO
+  draft_order: OrderDTO
+  provider_id: string
+  payment_method_id: string
+  amount: number
+  currency_code: string
+  attempt_number: number
+  idempotency_key: string
+  customer: PaymentCustomerDTO
+  account_holder: PaymentAccountHolderDTO
+  adapter_id: string
+  default_data: Record<string, unknown>
 }
 
 export type ValidatedSubscriptionItemHookPayload = {
