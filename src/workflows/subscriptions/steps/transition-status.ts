@@ -31,6 +31,9 @@ export type TransitionStatusStepInput = {
   actor_id?: string | null
   cancel_at_period_end?: boolean
   reason?: string | null
+  next_billing_at?: Date | string | null
+  clear_end_at?: boolean
+  end_at?: Date | string | null
 }
 
 export type TransitionStatusStepOutput = {
@@ -250,7 +253,32 @@ export const transitionStatusStep = createStep(
           payment_retry_at: null,
         }
       } else {
-        if (currentEndAt && currentEndAt.getTime() <= now.getTime()) {
+        let effectiveEndAt: Date | null = currentEndAt
+        let shouldPatchEndAt = false
+
+        if (effectiveActorType === ActorType.ADMIN) {
+          if (input.clear_end_at === true) {
+            effectiveEndAt = null
+            shouldPatchEndAt = true
+          } else if (input.end_at !== undefined) {
+            if (input.end_at === null) {
+              effectiveEndAt = null
+              shouldPatchEndAt = true
+            } else {
+              const parsedEndAt = toDateOrNull(input.end_at)
+              if (!parsedEndAt) {
+                throw new MedusaError(
+                  MedusaError.Types.INVALID_DATA,
+                  "Invalid end_at date"
+                )
+              }
+              effectiveEndAt = parsedEndAt
+              shouldPatchEndAt = true
+            }
+          }
+        }
+
+        if (effectiveEndAt && effectiveEndAt.getTime() <= now.getTime()) {
           throw new MedusaError(
             MedusaError.Types.NOT_ALLOWED,
             `Cannot resume subscription "${subscription.id}": end_at has already passed`
@@ -259,7 +287,20 @@ export const transitionStatusStep = createStep(
 
         const existingNext = toDateOrNull(subscription.next_billing_at)
         let restoredNextBilling: Date
-        if (existingNext && existingNext.getTime() > now.getTime()) {
+        if (
+          effectiveActorType === ActorType.ADMIN &&
+          input.next_billing_at !== undefined &&
+          input.next_billing_at !== null
+        ) {
+          const parsedNext = toDateOrNull(input.next_billing_at)
+          if (!parsedNext) {
+            throw new MedusaError(
+              MedusaError.Types.INVALID_DATA,
+              "Invalid next_billing_at date"
+            )
+          }
+          restoredNextBilling = parsedNext
+        } else if (existingNext && existingNext.getTime() > now.getTime()) {
           restoredNextBilling = existingNext
         } else if (
           plan &&
@@ -277,6 +318,7 @@ export const transitionStatusStep = createStep(
           id: subscription.id,
           status: SubscriptionStatus.ACTIVE,
           next_billing_at: restoredNextBilling,
+          ...(shouldPatchEndAt ? { end_at: effectiveEndAt } : {}),
           canceled_at: null,
           payment_retry_at: null,
         }

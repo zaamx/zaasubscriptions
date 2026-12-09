@@ -305,9 +305,15 @@ const SubscriptionPlansPage = () => {
       state: pagination,
       onPaginationChange: setPagination,
     },
-    onRowClick: (_event, plan) => {
-      setEditingPlan(plan)
-      setEditDrawerOpen(true)
+    onRowClick: (_event, rowOrPlan) => {
+      const resolvedPlan =
+        rowOrPlan && typeof rowOrPlan === "object" && "original" in rowOrPlan
+          ? (rowOrPlan as unknown as { original: SubscriptionPlan }).original
+          : rowOrPlan
+      if (resolvedPlan) {
+        setEditingPlan(resolvedPlan)
+        setEditDrawerOpen(true)
+      }
     },
   })
 

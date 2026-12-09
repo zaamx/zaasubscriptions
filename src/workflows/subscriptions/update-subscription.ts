@@ -75,6 +75,8 @@ export type UpdateSubscriptionWorkflowInput = {
   billing_mode?: BillingModeValue | null
   payment_provider_id?: string | null
   payment_method_id?: string | null
+  next_billing_at?: Date | string | null
+  end_at?: Date | string | null
   metadata?: Record<string, unknown> | null
 }
 
@@ -422,6 +424,48 @@ export const prepareSubscriptionUpdateStep = createStep(
             fieldUpdates.end_at = null
           }
         }
+      }
+    }
+
+    if (input.next_billing_at !== undefined) {
+      if (effectiveActorType !== ActorType.ADMIN) {
+        throw new MedusaError(
+          MedusaError.Types.NOT_ALLOWED,
+          "Only admin actors can directly override next_billing_at"
+        )
+      }
+      if (input.next_billing_at === null) {
+        fieldUpdates.next_billing_at = null
+      } else {
+        const parsedNext = toDateOrNull(input.next_billing_at)
+        if (!parsedNext) {
+          throw new MedusaError(
+            MedusaError.Types.INVALID_DATA,
+            "Invalid next_billing_at date"
+          )
+        }
+        fieldUpdates.next_billing_at = parsedNext
+      }
+    }
+
+    if (input.end_at !== undefined) {
+      if (effectiveActorType !== ActorType.ADMIN) {
+        throw new MedusaError(
+          MedusaError.Types.NOT_ALLOWED,
+          "Only admin actors can directly override end_at"
+        )
+      }
+      if (input.end_at === null) {
+        fieldUpdates.end_at = null
+      } else {
+        const parsedEnd = toDateOrNull(input.end_at)
+        if (!parsedEnd) {
+          throw new MedusaError(
+            MedusaError.Types.INVALID_DATA,
+            "Invalid end_at date"
+          )
+        }
+        fieldUpdates.end_at = parsedEnd
       }
     }
 

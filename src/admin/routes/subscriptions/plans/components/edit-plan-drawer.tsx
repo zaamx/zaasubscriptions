@@ -55,6 +55,12 @@ export const EditPlanDrawer = ({
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["subscription-plans"] })
       queryClient.invalidateQueries({
+        queryKey: ["subscription-plans-filter-options"],
+      })
+      queryClient.invalidateQueries({
+        queryKey: ["subscription-plans-edit-options"],
+      })
+      queryClient.invalidateQueries({
         queryKey: ["product-subscription-config"],
       })
       toast.success("Subscription plan updated")

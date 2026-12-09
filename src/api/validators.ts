@@ -1,6 +1,7 @@
 import { z } from "@medusajs/framework/zod"
 import {
   createFindParams,
+  createOperatorMap,
   createSelectParams,
 } from "@medusajs/medusa/api/utils/validators"
 import { DateTime } from "luxon"
@@ -287,8 +288,12 @@ export const AdminGetSubscriptionsQuerySchema = createFindParams({
       ])
       .optional(),
     billing_mode: z.nativeEnum(BillingMode).optional(),
+    currency_code: z.union([z.string(), z.array(z.string())]).optional(),
     region_id: z.union([z.string(), z.array(z.string())]).optional(),
     sales_channel_id: z.union([z.string(), z.array(z.string())]).optional(),
+    next_billing_at: createOperatorMap().optional(),
+    end_at: createOperatorMap().optional(),
+    created_at: createOperatorMap().optional(),
   })
 )
 export type AdminGetSubscriptionsQueryType = z.infer<
@@ -369,6 +374,8 @@ export const AdminUpdateSubscriptionSchema = z
     billing_mode: z.nativeEnum(BillingMode).optional(),
     payment_provider_id: z.string().trim().min(1).nullable().optional(),
     payment_method_id: z.string().trim().min(1).nullable().optional(),
+    next_billing_at: coercedOptionalDate,
+    end_at: coercedOptionalDate,
     metadata: MetadataSchema.optional(),
   })
   .strict()
@@ -381,6 +388,16 @@ export const SubscriptionActionReasonSchema = optionalStrictObject({
 })
 export type SubscriptionActionReasonType = z.infer<
   typeof SubscriptionActionReasonSchema
+>
+
+export const AdminResumeSubscriptionSchema = optionalStrictObject({
+  reason: z.string().trim().min(1).nullable().optional(),
+  next_billing_at: coercedOptionalDate,
+  clear_end_at: z.boolean().optional(),
+  end_at: coercedOptionalDate,
+})
+export type AdminResumeSubscriptionType = z.infer<
+  typeof AdminResumeSubscriptionSchema
 >
 
 export const AdminCancelSubscriptionSchema = optionalStrictObject({

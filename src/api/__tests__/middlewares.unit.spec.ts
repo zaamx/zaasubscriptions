@@ -14,8 +14,10 @@ import {
   AdminCreateSubscriptionPlanSchema,
   AdminCreateSubscriptionsSchema,
   AdminGenerateDraftSchema,
+  AdminGetSubscriptionsQuerySchema,
   AdminMigrateLegacySubscriptionsSchema,
   AdminProcessDueSubscriptionsSchema,
+  AdminResumeSubscriptionSchema,
   AdminUpdateSubscriptionPlanSchema,
   AdminUpdateSubscriptionSchema,
   AdminUpsertProductSubscriptionConfigSchema,
@@ -426,6 +428,28 @@ describe("Task 9 API Middlewares & Strict Zod Schemas", () => {
         AdminUpdateSubscriptionSchema.safeParse({
           billing_mode: BillingMode.AUTO_CHARGE,
           stock_location_id: null,
+          next_billing_at: "2027-01-15T12:00:00.000Z",
+          end_at: null,
+        }).success
+      ).toBe(true)
+
+      expect(
+        AdminResumeSubscriptionSchema.safeParse({
+          reason: "reactivated after review",
+          clear_end_at: true,
+          next_billing_at: "2027-02-01T12:00:00.000Z",
+        }).success
+      ).toBe(true)
+
+      expect(
+        AdminGetSubscriptionsQuerySchema.safeParse({
+          limit: "20",
+          offset: "0",
+          order: "-next_billing_at",
+          plan_id: "plan_01",
+          currency_code: "mxn",
+          next_billing_at: { $lte: "2026-12-09T18:00:00.000Z" },
+          end_at: { $lte: "2026-12-09T18:00:00.000Z" },
         }).success
       ).toBe(true)
 

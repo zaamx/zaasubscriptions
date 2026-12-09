@@ -16,6 +16,7 @@ import {
   AdminGetSubscriptionsQuerySchema,
   AdminMigrateLegacySubscriptionsSchema,
   AdminProcessDueSubscriptionsSchema,
+  AdminResumeSubscriptionSchema,
   AdminUpdateSubscriptionPlanSchema,
   AdminUpdateSubscriptionSchema,
   AdminUpsertProductSubscriptionConfigSchema,
@@ -267,7 +268,7 @@ export default defineMiddlewares({
     {
       methods: ["POST"],
       matcher: "/admin/subscriptions/:id/resume",
-      middlewares: [validateAndTransformBody(SubscriptionActionReasonSchema)],
+      middlewares: [validateAndTransformBody(AdminResumeSubscriptionSchema)],
     },
     {
       methods: ["POST"],

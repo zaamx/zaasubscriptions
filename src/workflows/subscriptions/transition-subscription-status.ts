@@ -25,6 +25,9 @@ export type TransitionSubscriptionStatusWorkflowInput = {
   actor_id?: string | null
   cancel_at_period_end?: boolean
   reason?: string | null
+  next_billing_at?: Date | string | null
+  clear_end_at?: boolean
+  end_at?: Date | string | null
 }
 
 export type TransitionSubscriptionStatusInput =
@@ -55,6 +58,9 @@ export const transitionSubscriptionStatusWorkflow = createWorkflow(
           actor_id: data.input.actor_id,
           cancel_at_period_end: data.input.cancel_at_period_end,
           reason: data.input.reason,
+          next_billing_at: data.input.next_billing_at,
+          clear_end_at: data.input.clear_end_at,
+          end_at: data.input.end_at,
         }
       }
     )

@@ -15,6 +15,9 @@ import {
 type TransitionBody = {
   reason?: string | null
   cancel_at_period_end?: boolean
+  next_billing_at?: Date | string | null
+  clear_end_at?: boolean
+  end_at?: Date | string | null
 }
 
 export async function runAdminSubscriptionTransition(
@@ -30,6 +33,9 @@ export async function runAdminSubscriptionTransition(
       actor_id: req.auth_context.actor_id,
       cancel_at_period_end: req.validatedBody?.cancel_at_period_end,
       reason: req.validatedBody?.reason ?? null,
+      next_billing_at: req.validatedBody?.next_billing_at,
+      clear_end_at: req.validatedBody?.clear_end_at,
+      end_at: req.validatedBody?.end_at,
     },
   })
 

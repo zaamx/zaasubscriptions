@@ -3,10 +3,10 @@ import type {
   MedusaResponse,
 } from "@medusajs/framework/http"
 import { runAdminSubscriptionTransition } from "../../../../helpers"
-import type { SubscriptionActionReasonType } from "../../../../middlewares"
+import type { AdminResumeSubscriptionType } from "../../../../middlewares"
 
 export async function POST(
-  req: AuthenticatedMedusaRequest<SubscriptionActionReasonType>,
+  req: AuthenticatedMedusaRequest<AdminResumeSubscriptionType>,
   res: MedusaResponse
 ) {
   return runAdminSubscriptionTransition(req, res, "resume")

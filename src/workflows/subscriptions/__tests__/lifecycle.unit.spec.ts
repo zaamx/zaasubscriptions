@@ -2448,5 +2448,112 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
       expect(state.subscriptions[0].payment_retry_at).not.toBeNull()
       expect(state.retries[0].status).toBe(RetryStatus.PENDING)
     })
+
+    it("allows admin to reschedule next_billing_at / clear end_at and blocks customer tampering", async () => {
+      const { container, state } = createLifecycleHarness({
+        subscriptions: [
+          makeSubscription({
+            id: "sub_reschedule",
+            status: SubscriptionStatus.ACTIVE,
+            customer_id: "cust_1",
+            next_billing_at: new Date("2025-07-24T22:11:00.000Z"),
+            end_at: new Date("2025-07-24T22:11:00.000Z"),
+          }),
+        ],
+      })
+
+      const nextTarget = new Date("2027-03-15T16:00:00.000Z")
+      const adminRes = await updateSubscriptionWorkflow(container).run({
+        input: {
+          id: "sub_reschedule",
+          actor_type: ActorType.ADMIN,
+          next_billing_at: nextTarget,
+          end_at: null,
+        },
+      })
+
+      expect(new Date(adminRes.result.next_billing_at as any).toISOString()).toBe(
+        nextTarget.toISOString()
+      )
+      expect(adminRes.result.end_at).toBeNull()
+      expect(state.subscriptions[0].end_at).toBeNull()
+
+      await expect(
+        updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_reschedule",
+            customer_id: "cust_1",
+            actor_type: ActorType.CUSTOMER,
+            next_billing_at: new Date("2099-01-01T00:00:00.000Z"),
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+      })
+    })
+
+    it("allows admin to resume an on_hold subscription with expired end_at via clear_end_at and optional custom next_billing_at", async () => {
+      const { container, state } = createLifecycleHarness({
+        subscriptions: [
+          makeSubscription({
+            id: "sub_expired_end_hold",
+            status: SubscriptionStatus.ON_HOLD,
+            customer_id: "cust_1",
+            next_billing_at: null,
+            end_at: new Date("2025-05-25T06:00:00.000Z"),
+          }),
+        ],
+      })
+
+      // Without clear_end_at -> rejected with NOT_ALLOWED
+      await expect(
+        transitionSubscriptionStatusWorkflow(container).run({
+          input: {
+            subscription_id: "sub_expired_end_hold",
+            action: "resume",
+            actor_type: ActorType.ADMIN,
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+      })
+
+      // Customer trying clear_end_at -> still rejected
+      await expect(
+        transitionSubscriptionStatusWorkflow(container).run({
+          input: {
+            subscription_id: "sub_expired_end_hold",
+            action: "resume",
+            customer_id: "cust_1",
+            actor_type: ActorType.CUSTOMER,
+            clear_end_at: true,
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.NOT_ALLOWED,
+      })
+
+      // Admin with clear_end_at + custom next_billing_at -> succeeds
+      const customNext = new Date("2027-04-01T15:00:00.000Z")
+      const resumed = await transitionSubscriptionStatusWorkflow(container).run({
+        input: {
+          subscription_id: "sub_expired_end_hold",
+          action: "resume",
+          actor_type: ActorType.ADMIN,
+          clear_end_at: true,
+          next_billing_at: customNext,
+        },
+      })
+
+      expect(resumed.result.status).toBe(SubscriptionStatus.ACTIVE)
+      expect(resumed.result.end_at).toBeNull()
+      expect(new Date(resumed.result.next_billing_at as any).toISOString()).toBe(
+        customNext.toISOString()
+      )
+      expect(state.subscriptions[0].end_at).toBeNull()
+    })
   })
 })

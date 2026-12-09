@@ -1,12 +1,20 @@
-import { ArrowLeft, ArrowUpRightOnBox, Spinner } from "@medusajs/icons"
+import {
+  ArrowLeft,
+  ArrowUpRightOnBox,
+  PencilSquare,
+  Spinner,
+} from "@medusajs/icons"
 import {
   Badge,
   Button,
+  Checkbox,
   Container,
+  Drawer,
   Heading,
   Input,
   Label,
   Prompt,
+  Select,
   StatusBadge,
   Table,
   Text,
@@ -14,7 +22,7 @@ import {
 } from "@medusajs/ui"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useMemo, useState } from "react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useLocation, useParams } from "react-router-dom"
 import {
   formatAmount,
   formatBillingMode,
@@ -30,8 +38,11 @@ import {
 } from "../../../lib/formatters"
 import { sdk } from "../../../lib/sdk"
 import {
+  BILLING_MODE_OPTIONS,
+  BillingMode,
   GenerateDraftResponse,
   SubscriptionCycle,
+  SubscriptionPlanListResponse,
   SubscriptionResponse,
 } from "../../../lib/types"
 
@@ -150,19 +161,68 @@ const DetailField = ({
   </div>
 )
 
+const TERMINAL_STATUSES = new Set(["canceled", "expired", "failed"])
+
+function toDateTimeLocalValue(value: string | null | undefined): string {
+  if (!value) {
+    return ""
+  }
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return ""
+  }
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function fromDateTimeLocalValue(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed) {
+    return null
+  }
+  const date = new Date(trimmed)
+  if (Number.isNaN(date.getTime())) {
+    return null
+  }
+  return date.toISOString()
+}
+
 const SubscriptionDetailPage = () => {
   const { id } = useParams<{ id: string }>()
+  const location = useLocation()
+  const backTo =
+    (location.state as { returnTo?: string } | null)?.returnTo ||
+    "/subscriptions"
   const queryClient = useQueryClient()
   const [confirmAction, setConfirmAction] = useState<ConfirmActionType | null>(
     null
   )
   const [reason, setReason] = useState("")
+  const [resumeClearEndAt, setResumeClearEndAt] = useState(false)
+  const [resumeNextBillingInput, setResumeNextBillingInput] = useState("")
   const [activeAction, setActiveAction] = useState<PendingAction | null>(null)
+
+  const [editDrawerOpen, setEditDrawerOpen] = useState(false)
+  const [editPlanId, setEditPlanId] = useState("")
+  const [editBillingMode, setEditBillingMode] = useState<BillingMode>("draft_manual")
+  const [editNextBillingInput, setEditNextBillingInput] = useState("")
+  const [editEndAtInput, setEditEndAtInput] = useState("")
+  const [editFormError, setEditFormError] = useState<string | null>(null)
 
   const { data, isLoading, isError, error } = useQuery<SubscriptionResponse>({
     queryKey: ["subscription", id],
     queryFn: () => sdk.client.fetch(`/admin/subscriptions/${id}`),
     enabled: !!id,
+  })
+
+  const { data: plansData } = useQuery<SubscriptionPlanListResponse>({
+    queryKey: ["subscription-plans-edit-options"],
+    queryFn: () =>
+      sdk.client.fetch("/admin/subscription-plans", {
+        query: { limit: 100, offset: 0 },
+      }),
+    enabled: editDrawerOpen,
+    staleTime: 60_000,
   })
 
   const subscription = data?.subscription
@@ -263,9 +323,13 @@ const SubscriptionDetailPage = () => {
     mutationFn: ({
       action,
       actionReason,
+      clearEndAt,
+      nextBillingAt,
     }: {
       action: ConfirmActionType
       actionReason: string
+      clearEndAt?: boolean
+      nextBillingAt?: string | null
     }) => {
       setActiveAction(action)
       const trimmedReason = actionReason.trim()
@@ -280,7 +344,14 @@ const SubscriptionDetailPage = () => {
         case "resume":
           return sdk.client.fetch<SubscriptionResponse>(
             `/admin/subscriptions/${id}/resume`,
-            { method: "POST", body: reasonPayload }
+            {
+              method: "POST",
+              body: {
+                ...reasonPayload,
+                ...(clearEndAt ? { clear_end_at: true } : {}),
+                ...(nextBillingAt ? { next_billing_at: nextBillingAt } : {}),
+              },
+            }
           )
         case "skip_cycle":
           return sdk.client.fetch<SubscriptionResponse>(
@@ -318,6 +389,8 @@ const SubscriptionDetailPage = () => {
       toast.success(messages[variables.action])
       setConfirmAction(null)
       setReason("")
+      setResumeClearEndAt(false)
+      setResumeNextBillingInput("")
     },
     onError: (err) => {
       toast.error(getErrorMessage(err, "Failed to update subscription"))
@@ -327,8 +400,52 @@ const SubscriptionDetailPage = () => {
     },
   })
 
+  const updateScheduleMutation = useMutation({
+    mutationFn: (payload: {
+      plan_id?: string
+      billing_mode?: BillingMode
+      next_billing_at?: string | null
+      end_at?: string | null
+    }) =>
+      sdk.client.fetch<SubscriptionResponse>(`/admin/subscriptions/${id}`, {
+        method: "POST",
+        body: payload,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["subscription", id] })
+      queryClient.invalidateQueries({ queryKey: ["subscriptions"] })
+      toast.success("Subscription schedule updated")
+      setEditDrawerOpen(false)
+      setEditFormError(null)
+    },
+    onError: (err) => {
+      const msg = getErrorMessage(err, "Failed to update schedule")
+      setEditFormError(msg)
+      toast.error(msg)
+    },
+  })
+
+  const availablePlans = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; code: string }>()
+    if (subscription?.plan?.id) {
+      map.set(subscription.plan.id, {
+        id: subscription.plan.id,
+        name: subscription.plan.name,
+        code: subscription.plan.code,
+      })
+    }
+    for (const p of plansData?.subscription_plans ?? []) {
+      if (p.active || p.id === subscription?.plan?.id) {
+        map.set(p.id, { id: p.id, name: p.name, code: p.code })
+      }
+    }
+    return Array.from(map.values())
+  }, [plansData?.subscription_plans, subscription?.plan])
+
   const isMutating =
-    generateDraftMutation.isPending || transitionMutation.isPending
+    generateDraftMutation.isPending ||
+    transitionMutation.isPending ||
+    updateScheduleMutation.isPending
 
   if (isLoading) {
     return (
@@ -343,7 +460,7 @@ const SubscriptionDetailPage = () => {
       <Container className="flex flex-col gap-y-4 p-6">
         <div className="flex items-center gap-x-2">
           <Button asChild size="small" variant="secondary">
-            <Link to="/subscriptions">
+            <Link to={backTo}>
               <ArrowLeft />
               Back to Subscriptions
             </Link>
@@ -374,6 +491,62 @@ const SubscriptionDetailPage = () => {
     new Date(subscription.next_billing_at!).getTime() > Date.now()
   const canCancelNow =
     subscription.status !== "canceled" && subscription.status !== "expired"
+  const canEditSchedule = !TERMINAL_STATUSES.has(subscription.status)
+  const hasExpiredEndAt = Boolean(
+    subscription.end_at &&
+      !Number.isNaN(new Date(subscription.end_at).getTime()) &&
+      new Date(subscription.end_at).getTime() <= Date.now()
+  )
+  const hasPastDueNextBilling = Boolean(
+    subscription.status === "active" &&
+      subscription.next_billing_at &&
+      !Number.isNaN(new Date(subscription.next_billing_at).getTime()) &&
+      new Date(subscription.next_billing_at).getTime() <= Date.now()
+  )
+
+  const openEditDrawer = () => {
+    setEditPlanId(subscription.plan_id ?? subscription.plan?.id ?? "")
+    setEditBillingMode(subscription.billing_mode)
+    setEditNextBillingInput(toDateTimeLocalValue(subscription.next_billing_at))
+    setEditEndAtInput(toDateTimeLocalValue(subscription.end_at))
+    setEditFormError(null)
+    setEditDrawerOpen(true)
+  }
+
+  const handleSaveSchedule = () => {
+    setEditFormError(null)
+    const nextBillingIso = editNextBillingInput.trim()
+      ? fromDateTimeLocalValue(editNextBillingInput)
+      : null
+    if (editNextBillingInput.trim() && !nextBillingIso) {
+      setEditFormError("Invalid Next Billing date")
+      return
+    }
+    const endAtIso = editEndAtInput.trim()
+      ? fromDateTimeLocalValue(editEndAtInput)
+      : null
+    if (editEndAtInput.trim() && !endAtIso) {
+      setEditFormError("Invalid End At date")
+      return
+    }
+
+    const currentPlanId = subscription.plan_id ?? subscription.plan?.id ?? ""
+    const payload: {
+      plan_id?: string
+      billing_mode?: BillingMode
+      next_billing_at?: string | null
+      end_at?: string | null
+    } = {
+      billing_mode: editBillingMode,
+      next_billing_at: nextBillingIso,
+      end_at: endAtIso,
+    }
+    if (editPlanId && editPlanId !== currentPlanId) {
+      payload.plan_id = editPlanId
+    }
+
+    updateScheduleMutation.mutate(payload)
+  }
 
   const customer = customerData?.customer
   const customerName = customer
@@ -388,7 +561,7 @@ const SubscriptionDetailPage = () => {
       <Container className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
         <div className="flex flex-wrap items-center gap-3">
           <Button asChild size="small" variant="secondary">
-            <Link to="/subscriptions">
+            <Link to={backTo}>
               <ArrowLeft />
               Subscriptions
             </Link>
@@ -447,6 +620,8 @@ const SubscriptionDetailPage = () => {
               isLoading={activeAction === "resume"}
               onClick={() => {
                 setReason("")
+                setResumeClearEndAt(hasExpiredEndAt)
+                setResumeNextBillingInput("")
                 setConfirmAction("resume")
               }}
             >
@@ -602,9 +777,22 @@ const SubscriptionDetailPage = () => {
         <Container className="divide-y p-0">
           <div className="flex items-center justify-between px-6 py-4">
             <Heading level="h2">Plan & Schedule</Heading>
-            <Button asChild size="small" variant="transparent">
-              <Link to="/subscriptions/plans">View Plans</Link>
-            </Button>
+            <div className="flex items-center gap-x-2">
+              {canEditSchedule && (
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={isMutating}
+                  onClick={openEditDrawer}
+                >
+                  <PencilSquare />
+                  Edit Schedule
+                </Button>
+              )}
+              <Button asChild size="small" variant="transparent">
+                <Link to="/subscriptions/plans">View Plans</Link>
+              </Button>
+            </div>
           </div>
           <div className="grid grid-cols-1 gap-4 px-6 py-4 sm:grid-cols-2">
             <DetailField
@@ -643,7 +831,18 @@ const SubscriptionDetailPage = () => {
 
             <DetailField
               label="Next Billing At"
-              value={formatDate(subscription.next_billing_at, true)}
+              value={
+                <div className="flex flex-wrap items-center gap-x-2">
+                  <Text size="small" leading="compact" weight="plus">
+                    {formatDate(subscription.next_billing_at, true)}
+                  </Text>
+                  {hasPastDueNextBilling && (
+                    <Badge size="2xsmall" color="orange">
+                      Past due
+                    </Badge>
+                  )}
+                </div>
+              }
             />
 
             <DetailField
@@ -653,7 +852,20 @@ const SubscriptionDetailPage = () => {
 
             <DetailField
               label="End At"
-              value={formatDate(subscription.end_at, true)}
+              value={
+                <div className="flex flex-wrap items-center gap-x-2">
+                  <Text size="small" leading="compact" weight="plus">
+                    {formatDate(subscription.end_at, true)}
+                  </Text>
+                  {hasExpiredEndAt &&
+                    subscription.status !== "expired" &&
+                    subscription.status !== "canceled" && (
+                      <Badge size="2xsmall" color="red">
+                        Expired date
+                      </Badge>
+                    )}
+                </div>
+              }
             />
 
             <DetailField
@@ -976,6 +1188,8 @@ const SubscriptionDetailPage = () => {
           if (!open && !transitionMutation.isPending) {
             setConfirmAction(null)
             setReason("")
+            setResumeClearEndAt(false)
+            setResumeNextBillingInput("")
           }
         }}
         variant={promptConfig?.variant ?? "confirmation"}
@@ -988,17 +1202,64 @@ const SubscriptionDetailPage = () => {
             </Prompt.Description>
           </Prompt.Header>
 
-          <div className="flex flex-col gap-y-2 px-6 pt-4">
-            <Label htmlFor="transition-reason" weight="plus">
-              Reason (optional)
-            </Label>
-            <Input
-              id="transition-reason"
-              placeholder="Optional audit note..."
-              value={reason}
-              disabled={transitionMutation.isPending}
-              onChange={(e) => setReason(e.target.value)}
-            />
+          <div className="flex flex-col gap-y-4 px-6 pt-4">
+            {confirmAction === "resume" && hasExpiredEndAt && (
+              <div className="flex flex-col gap-y-2 rounded-lg border border-ui-border-error bg-ui-bg-subtle p-3">
+                <Text size="small" leading="compact" className="text-ui-fg-error">
+                  End At ({formatDate(subscription.end_at, true)}) has already
+                  passed. Clear the expired End At date to allow resuming.
+                </Text>
+                <div className="flex items-center gap-x-2">
+                  <Checkbox
+                    id="resume-clear-end-at"
+                    checked={resumeClearEndAt}
+                    disabled={transitionMutation.isPending}
+                    onCheckedChange={(checked) =>
+                      setResumeClearEndAt(checked === true)
+                    }
+                  />
+                  <Label htmlFor="resume-clear-end-at" size="small">
+                    Clear expired End At date and resume
+                  </Label>
+                </div>
+              </div>
+            )}
+
+            {confirmAction === "resume" && (
+              <div className="flex flex-col gap-y-1.5">
+                <Label htmlFor="resume-next-billing" weight="plus">
+                  Custom Next Billing At (optional)
+                </Label>
+                <Input
+                  id="resume-next-billing"
+                  type="datetime-local"
+                  value={resumeNextBillingInput}
+                  disabled={transitionMutation.isPending}
+                  onChange={(e) => setResumeNextBillingInput(e.target.value)}
+                />
+                <Text
+                  size="small"
+                  leading="compact"
+                  className="text-ui-fg-subtle"
+                >
+                  Leave blank to recalculate automatically from the plan
+                  starting now.
+                </Text>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-y-2">
+              <Label htmlFor="transition-reason" weight="plus">
+                Reason (optional)
+              </Label>
+              <Input
+                id="transition-reason"
+                placeholder="Optional audit note..."
+                value={reason}
+                disabled={transitionMutation.isPending}
+                onChange={(e) => setReason(e.target.value)}
+              />
+            </div>
           </div>
 
           <Prompt.Footer>
@@ -1010,9 +1271,16 @@ const SubscriptionDetailPage = () => {
               onClick={(e) => {
                 e.preventDefault()
                 if (confirmAction) {
+                  const customNextIso =
+                    confirmAction === "resume" && resumeNextBillingInput.trim()
+                      ? fromDateTimeLocalValue(resumeNextBillingInput)
+                      : undefined
                   transitionMutation.mutate({
                     action: confirmAction,
                     actionReason: reason,
+                    clearEndAt:
+                      confirmAction === "resume" ? resumeClearEndAt : undefined,
+                    nextBillingAt: customNextIso ?? undefined,
                   })
                 }
               }}
@@ -1024,6 +1292,184 @@ const SubscriptionDetailPage = () => {
           </Prompt.Footer>
         </Prompt.Content>
       </Prompt>
+
+      {/* Edit Schedule & Billing Drawer */}
+      <Drawer
+        open={editDrawerOpen}
+        onOpenChange={(open) => {
+          if (!updateScheduleMutation.isPending) {
+            setEditDrawerOpen(open)
+            if (!open) {
+              setEditFormError(null)
+            }
+          }
+        }}
+      >
+        <Drawer.Content>
+          <Drawer.Header>
+            <Drawer.Title>Edit Schedule & Billing</Drawer.Title>
+          </Drawer.Header>
+
+          <Drawer.Body className="flex-1 overflow-auto p-6">
+            <div className="flex flex-col gap-y-5">
+              {editFormError && (
+                <Text size="small" className="text-ui-fg-error">
+                  {editFormError}
+                </Text>
+              )}
+
+              <div className="flex flex-col gap-y-2">
+                <Label htmlFor="edit-next-billing" weight="plus">
+                  Next Billing At
+                </Label>
+                <div className="flex items-center gap-x-2">
+                  <div className="flex-1">
+                    <Input
+                      id="edit-next-billing"
+                      type="datetime-local"
+                      value={editNextBillingInput}
+                      disabled={updateScheduleMutation.isPending}
+                      onChange={(e) => setEditNextBillingInput(e.target.value)}
+                    />
+                  </div>
+                  {editNextBillingInput && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={updateScheduleMutation.isPending}
+                      onClick={() => setEditNextBillingInput("")}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                </div>
+                <Text
+                  size="small"
+                  leading="compact"
+                  className="text-ui-fg-subtle"
+                >
+                  Reschedule the exact date and time for the next billing cycle
+                  (shown in your browser local timezone).
+                </Text>
+              </div>
+
+              <div className="flex flex-col gap-y-2">
+                <Label htmlFor="edit-end-at" weight="plus">
+                  End At (Expiration Date)
+                </Label>
+                <div className="flex items-center gap-x-2">
+                  <div className="flex-1">
+                    <Input
+                      id="edit-end-at"
+                      type="datetime-local"
+                      value={editEndAtInput}
+                      disabled={updateScheduleMutation.isPending}
+                      onChange={(e) => setEditEndAtInput(e.target.value)}
+                    />
+                  </div>
+                  {editEndAtInput && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={updateScheduleMutation.isPending}
+                      onClick={() => setEditEndAtInput("")}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                </div>
+                <Text
+                  size="small"
+                  leading="compact"
+                  className="text-ui-fg-subtle"
+                >
+                  Leave empty for no expiration date. Clear an expired End At
+                  date if you need to resume a legacy subscription.
+                </Text>
+              </div>
+
+              <div className="flex flex-col gap-y-2">
+                <Label htmlFor="edit-billing-mode" weight="plus">
+                  Billing Mode
+                </Label>
+                <Select
+                  value={editBillingMode}
+                  disabled={updateScheduleMutation.isPending}
+                  onValueChange={(value) =>
+                    setEditBillingMode(value as BillingMode)
+                  }
+                >
+                  <Select.Trigger id="edit-billing-mode">
+                    <Select.Value placeholder="Select billing mode" />
+                  </Select.Trigger>
+                  <Select.Content>
+                    {BILLING_MODE_OPTIONS.map((opt) => (
+                      <Select.Item key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </Select.Item>
+                    ))}
+                  </Select.Content>
+                </Select>
+              </div>
+
+              {availablePlans.length > 0 && (
+                <div className="flex flex-col gap-y-2">
+                  <Label htmlFor="edit-plan-id" weight="plus">
+                    Subscription Plan
+                  </Label>
+                  <Select
+                    value={editPlanId}
+                    disabled={updateScheduleMutation.isPending}
+                    onValueChange={setEditPlanId}
+                  >
+                    <Select.Trigger id="edit-plan-id">
+                      <Select.Value placeholder="Select plan" />
+                    </Select.Trigger>
+                    <Select.Content>
+                      {availablePlans.map((plan) => (
+                        <Select.Item key={plan.id} value={plan.id}>
+                          {plan.name} ({plan.code})
+                        </Select.Item>
+                      ))}
+                    </Select.Content>
+                  </Select>
+                  <Text
+                    size="small"
+                    leading="compact"
+                    className="text-ui-fg-subtle"
+                  >
+                    Changing plan validates item eligibility against the target
+                    plan. Explicit dates above will override auto-calculated
+                    dates.
+                  </Text>
+                </div>
+              )}
+            </div>
+          </Drawer.Body>
+
+          <Drawer.Footer>
+            <div className="flex items-center justify-end gap-x-2">
+              <Drawer.Close asChild>
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={updateScheduleMutation.isPending}
+                >
+                  Cancel
+                </Button>
+              </Drawer.Close>
+              <Button
+                size="small"
+                isLoading={updateScheduleMutation.isPending}
+                disabled={updateScheduleMutation.isPending}
+                onClick={handleSaveSchedule}
+              >
+                Save Schedule
+              </Button>
+            </div>
+          </Drawer.Footer>
+        </Drawer.Content>
+      </Drawer>
     </div>
   )
 }
