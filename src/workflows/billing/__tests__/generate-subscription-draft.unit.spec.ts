@@ -1162,7 +1162,8 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
         },
       })
 
-      expect(mockOrderStore.createOrderCalls[0].items[0].unit_price).toBeUndefined()
+      expect(mockOrderStore.createOrderCalls[0].items[0].unit_price).toBe(80)
+      expect(mockOrderStore.createOrderCalls[0].items[0].is_tax_inclusive).toBe(false)
       expect(bigNumberRun.result.already_existed).toBe(false)
       expect(state.paymentCollections[0].amount).toBe(80)
 

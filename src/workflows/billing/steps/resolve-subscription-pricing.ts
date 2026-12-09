@@ -325,6 +325,8 @@ export const resolveSubscriptionPricingStep = createStep(
         ) {
           resolved.is_tax_inclusive =
             calculatedPrice.is_calculated_price_tax_inclusive
+        } else {
+          resolved.is_tax_inclusive = false
         }
         return resolved
       }
@@ -351,16 +353,17 @@ export const resolveSubscriptionPricingStep = createStep(
         }
         const pct = typeof plan.discount_pct === "number" ? plan.discount_pct : 0
         resolved.unit_price = roundPrice(baseAmount * (1 - pct / 100))
-      } else if (calculatedPrice?.is_calculated_price_price_list === true) {
-        // Inject price-list price; omit base price so Medusa resolves region base price natively
-        resolved.unit_price = Number(calculatedPrice.calculated_amount)
+      } else if (typeof baseAmount === "number" && Number.isFinite(baseAmount)) {
+        // Populate both price-list and base catalog prices with `is_tax_inclusive`
+        // so all lines take Medusa createOrderWorkflow's pre-priced path consistently
+        // (avoids Medusa v2.14.2 core bug when mixing pre-priced bundle children with
+        // unpriced parent/catalog lines in the same order).
+        resolved.unit_price = Number(baseAmount)
       }
 
-      if (
-        resolved.unit_price !== undefined &&
-        typeof isTaxInclusive === "boolean"
-      ) {
-        resolved.is_tax_inclusive = isTaxInclusive
+      if (resolved.unit_price !== undefined) {
+        resolved.is_tax_inclusive =
+          typeof isTaxInclusive === "boolean" ? isTaxInclusive : false
       }
 
       return resolved
