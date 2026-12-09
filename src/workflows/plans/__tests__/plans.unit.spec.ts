@@ -59,6 +59,7 @@ type MockProductConfig = {
   is_subscribable: boolean
   subscription_only: boolean
   default_plan_id: string | null
+  variant_plans?: Record<string, string[]> | null
   metadata: Record<string, unknown> | null
   plans: string[]
 }
@@ -70,7 +71,11 @@ type MockSubscription = {
 }
 
 type MockState = {
-  products: Array<{ id: string; title?: string }>
+  products: Array<{
+    id: string
+    title?: string
+    variants?: Array<{ id: string }>
+  }>
   plans: MockPlan[]
   productConfigs: MockProductConfig[]
   subscriptions: MockSubscription[]
@@ -282,6 +287,7 @@ function createHarness(initial: Partial<MockState> = {}) {
           is_subscribable: Boolean(input.is_subscribable),
           subscription_only: Boolean(input.subscription_only),
           default_plan_id: input.default_plan_id ?? null,
+          variant_plans: input.variant_plans ?? null,
           metadata: input.metadata ?? null,
           plans: Array.isArray(input.plans) ? [...input.plans] : [],
         }
@@ -308,6 +314,9 @@ function createHarness(initial: Partial<MockState> = {}) {
         }
         if (patch.default_plan_id !== undefined) {
           target.default_plan_id = patch.default_plan_id
+        }
+        if (patch.variant_plans !== undefined) {
+          target.variant_plans = patch.variant_plans
         }
         if (patch.metadata !== undefined) {
           target.metadata = patch.metadata
@@ -1235,6 +1244,7 @@ describe("Task 5: Plan & Product Subscription Config Workflows", () => {
         is_subscribable: true,
         subscription_only: false,
         default_plan_id: "plan_1",
+        variant_plans: null,
         metadata: { tier: "gold" },
         plans: ["plan_1"],
       })
@@ -1298,6 +1308,192 @@ describe("Task 5: Plan & Product Subscription Config Workflows", () => {
       })
       expect(emptied.plans).toEqual([])
       expect(emptied.default_plan_id).toBeNull()
+    })
+
+    it("validates, deduplicates, prunes, clears, and compensates variant_plans cleanly", async () => {
+      const { container, state } = createHarness({
+        products: [
+          {
+            id: "prod_hcw",
+            variants: [
+              { id: "var_mensual" },
+              { id: "var_semestre" },
+              { id: "var_anual" },
+              { id: "var_onetime" },
+            ],
+          },
+        ],
+        plans: [
+          makePlanRecord({ id: "plan_m", code: "monthly" }),
+          makePlanRecord({ id: "plan_s", code: "semiannual" }),
+          makePlanRecord({ id: "plan_a", code: "annual" }),
+          makePlanRecord({ id: "plan_other", code: "other" }),
+        ],
+      })
+
+      // Rejects variant_id not belonging to the product
+      await expect(
+        upsertProductSubscriptionConfigWorkflow(container).run({
+          input: {
+            product_id: "prod_hcw",
+            is_subscribable: true,
+            plan_ids: ["plan_m", "plan_s", "plan_a"],
+            variant_plans: {
+              var_foreign: ["plan_m"],
+            },
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("var_foreign"),
+      })
+
+      // Rejects plan_id in variant_plans not included in plan_ids
+      await expect(
+        upsertProductSubscriptionConfigWorkflow(container).run({
+          input: {
+            product_id: "prod_hcw",
+            is_subscribable: true,
+            plan_ids: ["plan_m", "plan_s"],
+            variant_plans: {
+              var_mensual: ["plan_other"],
+            },
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("plan_other"),
+      })
+
+      // Rejects non-plain-object variant_plans and non-array variant entries
+      await expect(
+        upsertProductSubscriptionConfigWorkflow(container).run({
+          input: {
+            product_id: "prod_hcw",
+            is_subscribable: true,
+            plan_ids: ["plan_m"],
+            variant_plans: ["plan_m"] as any,
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+      })
+
+      await expect(
+        upsertProductSubscriptionConfigWorkflow(container).run({
+          input: {
+            product_id: "prod_hcw",
+            is_subscribable: true,
+            plan_ids: ["plan_m"],
+            variant_plans: { var_mensual: "plan_m" } as any,
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+      })
+
+      // Creates with deduplicated plan arrays + explicit empty [] for non-subscribable variant
+      const { result: created } = await upsertProductSubscriptionConfigWorkflow(
+        container
+      ).run({
+        input: {
+          product_id: "prod_hcw",
+          is_subscribable: true,
+          plan_ids: ["plan_m", "plan_s", "plan_a"],
+          variant_plans: {
+            var_mensual: ["plan_m", "plan_m"],
+            var_semestre: ["plan_s", "plan_m"],
+            var_anual: ["plan_a"],
+            var_onetime: [],
+          },
+        },
+      })
+
+      expect(created.variant_plans).toEqual({
+        var_mensual: ["plan_m"],
+        var_semestre: ["plan_s", "plan_m"],
+        var_anual: ["plan_a"],
+        var_onetime: [],
+      })
+
+      // Omitting variant_plans during update while removing plan_m prunes dangling plan_m
+      const { result: pruned } = await upsertProductSubscriptionConfigWorkflow(
+        container
+      ).run({
+        input: {
+          product_id: "prod_hcw",
+          is_subscribable: true,
+          plan_ids: ["plan_s", "plan_a"],
+        },
+      })
+
+      expect(pruned.variant_plans).toEqual({
+        var_mensual: [],
+        var_semestre: ["plan_s"],
+        var_anual: ["plan_a"],
+        var_onetime: [],
+      })
+
+      // Explicitly passing variant_plans: null clears it to null
+      const { result: cleared } = await upsertProductSubscriptionConfigWorkflow(
+        container
+      ).run({
+        input: {
+          product_id: "prod_hcw",
+          is_subscribable: true,
+          plan_ids: ["plan_s", "plan_a"],
+          variant_plans: null,
+        },
+      })
+
+      expect(cleared.variant_plans).toBeNull()
+
+      // Step compensation restores previous.variant_plans cleanly on downstream failure
+      await upsertProductSubscriptionConfigWorkflow(container).run({
+        input: {
+          product_id: "prod_hcw",
+          is_subscribable: true,
+          plan_ids: ["plan_m", "plan_a"],
+          variant_plans: {
+            var_mensual: ["plan_m"],
+            var_anual: ["plan_a"],
+          },
+        },
+      })
+
+      const failStep = createStep("fail-after-variant-plans-update", async () => {
+        throw new Error("Variant plans rollback trigger")
+      })
+      const rollbackWorkflow = createWorkflow(
+        "test-variant-plans-rollback",
+        function (input: any) {
+          const res = upsertProductSubscriptionConfigStep(input)
+          failStep()
+          return new WorkflowResponse(res)
+        }
+      )
+
+      await expect(
+        rollbackWorkflow(container).run({
+          input: {
+            product_id: "prod_hcw",
+            is_subscribable: true,
+            plan_ids: ["plan_m", "plan_a"],
+            variant_plans: null,
+          },
+        })
+      ).rejects.toMatchObject({
+        message: expect.stringContaining("Variant plans rollback trigger"),
+      })
+
+      expect(state.productConfigs[0].variant_plans).toEqual({
+        var_mensual: ["plan_m"],
+        var_anual: ["plan_a"],
+      })
     })
   })
 })

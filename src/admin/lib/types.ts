@@ -66,6 +66,7 @@ export type ProductSubscriptionConfig = {
   is_subscribable: boolean
   subscription_only: boolean
   default_plan_id: string | null
+  variant_plans?: Record<string, string[]> | null
   metadata: Record<string, unknown> | null
   plans?: SubscriptionPlan[]
   created_at?: string
@@ -177,6 +178,7 @@ export type ProductSubscriptionConfigPayload = {
   subscription_only?: boolean
   default_plan_id?: string | null
   plan_ids: string[]
+  variant_plans?: Record<string, string[]> | null
   metadata?: Record<string, unknown> | null
 }
 

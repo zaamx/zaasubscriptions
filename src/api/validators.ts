@@ -229,6 +229,10 @@ export const AdminUpsertProductSubscriptionConfigSchema = z
     subscription_only: z.boolean().optional(),
     default_plan_id: z.string().trim().min(1).nullable().optional(),
     plan_ids: z.array(z.string().trim().min(1)),
+    variant_plans: z
+      .record(z.string().trim().min(1), z.array(z.string().trim().min(1)))
+      .nullable()
+      .optional(),
     metadata: MetadataSchema.optional(),
   })
   .strict()
@@ -243,6 +247,21 @@ export const AdminUpsertProductSubscriptionConfigSchema = z
         path: ["default_plan_id"],
         message: "default_plan_id must be included in plan_ids",
       })
+    }
+
+    if (data.variant_plans) {
+      const planIdSet = new Set(data.plan_ids)
+      for (const [variantId, planIds] of Object.entries(data.variant_plans)) {
+        for (const planId of planIds) {
+          if (!planIdSet.has(planId)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["variant_plans", variantId],
+              message: `Plan "${planId}" in variant_plans["${variantId}"] must be included in plan_ids`,
+            })
+          }
+        }
+      }
     }
   })
 export type AdminUpsertProductSubscriptionConfigType = z.infer<

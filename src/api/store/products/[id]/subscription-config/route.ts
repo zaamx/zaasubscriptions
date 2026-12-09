@@ -11,6 +11,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       "is_subscribable",
       "subscription_only",
       "default_plan_id",
+      "variant_plans",
       "metadata",
       "plans.*",
     ],
@@ -24,6 +25,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
         is_subscribable?: boolean
         subscription_only?: boolean
         default_plan_id?: string | null
+        variant_plans?: Record<string, string[]> | null
         metadata?: Record<string, unknown> | null
         plans?: Array<{
           id: string
@@ -47,15 +49,33 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     ? config.plans.filter((plan) => plan && plan.active === true && !plan.deleted_at)
     : []
 
+  const activePlanIdSet = new Set(activePlans.map((plan) => plan.id))
+
   const defaultPlanId =
-    config.default_plan_id &&
-    activePlans.some((plan) => plan.id === config.default_plan_id)
+    config.default_plan_id && activePlanIdSet.has(config.default_plan_id)
       ? config.default_plan_id
       : null
+
+  let sanitizedVariantPlans: Record<string, string[]> | null = null
+  if (
+    config.variant_plans &&
+    typeof config.variant_plans === "object" &&
+    !Array.isArray(config.variant_plans)
+  ) {
+    sanitizedVariantPlans = {}
+    for (const [variantId, planIds] of Object.entries(config.variant_plans)) {
+      if (Array.isArray(planIds)) {
+        sanitizedVariantPlans[variantId] = planIds.filter(
+          (id): id is string => typeof id === "string" && activePlanIdSet.has(id)
+        )
+      }
+    }
+  }
 
   const sanitizedConfig = {
     ...config,
     default_plan_id: defaultPlanId,
+    variant_plans: sanitizedVariantPlans,
     plans: activePlans,
   }
 

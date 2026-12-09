@@ -336,8 +336,40 @@ describe("Task 9 API Middlewares & Strict Zod Schemas", () => {
           subscription_only: false,
           default_plan_id: "plan_1",
           plan_ids: ["plan_1", "plan_2"],
+          variant_plans: {
+            var_1: ["plan_1"],
+            var_2: [],
+          },
         }).success
       ).toBe(true)
+
+      expect(
+        AdminUpsertProductSubscriptionConfigSchema.safeParse({
+          is_subscribable: true,
+          plan_ids: ["plan_1"],
+          variant_plans: null,
+        }).success
+      ).toBe(true)
+
+      expect(
+        AdminUpsertProductSubscriptionConfigSchema.safeParse({
+          is_subscribable: true,
+          plan_ids: ["plan_1"],
+          variant_plans: {
+            var_1: ["plan_not_assigned"],
+          },
+        }).success
+      ).toBe(false)
+
+      expect(
+        AdminUpsertProductSubscriptionConfigSchema.safeParse({
+          is_subscribable: true,
+          plan_ids: ["plan_1"],
+          variant_plans: {
+            "": ["plan_1"],
+          },
+        }).success
+      ).toBe(false)
 
       expect(
         AdminUpsertProductSubscriptionConfigSchema.safeParse({

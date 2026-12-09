@@ -210,6 +210,10 @@ describe("Task 9 API Middleware Execution & Route Handlers", () => {
               is_subscribable: true,
               subscription_only: false,
               default_plan_id: "plan_inactive",
+              variant_plans: {
+                var_1: ["plan_active", "plan_inactive", "plan_deleted"],
+                var_2: [],
+              },
               metadata: null,
               plans: [
                 makePlan({ id: "plan_active", active: true, deleted_at: null }),
@@ -233,11 +237,20 @@ describe("Task 9 API Middleware Execution & Route Handlers", () => {
         res
       )
 
+      expect(query.graph).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fields: expect.arrayContaining(["variant_plans"]),
+        })
+      )
       expect(res.statusCode).toBe(200)
       expect(res.body.is_subscribable).toBe(true)
       expect(res.body.plans).toHaveLength(1)
       expect(res.body.plans[0].id).toBe("plan_active")
       expect(res.body.product_subscription_config.default_plan_id).toBeNull()
+      expect(res.body.product_subscription_config.variant_plans).toEqual({
+        var_1: ["plan_active"],
+        var_2: [],
+      })
 
       // Unconfigured product fallback
       query.graph.mockResolvedValueOnce({ data: [] })

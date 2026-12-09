@@ -422,7 +422,10 @@ export async function validateItemsWithProductConfigs(params: {
   const configByProductId = new Map<string, ProductSubscriptionConfigDTO>()
   for (const cfg of configs ?? []) {
     if (cfg?.product_id) {
-      configByProductId.set(cfg.product_id, cfg)
+      configByProductId.set(
+        cfg.product_id,
+        cfg as unknown as ProductSubscriptionConfigDTO
+      )
     }
   }
 
@@ -451,6 +454,30 @@ export async function validateItemsWithProductConfigs(params: {
         MedusaError.Types.INVALID_DATA,
         `Subscription plan "${item.plan_id}" is not assigned to product "${item.product_id}"`
       )
+    }
+
+    if (
+      config.variant_plans &&
+      typeof config.variant_plans === "object" &&
+      !Array.isArray(config.variant_plans) &&
+      Object.prototype.hasOwnProperty.call(
+        config.variant_plans,
+        item.variant_id
+      )
+    ) {
+      const allowed = config.variant_plans[item.variant_id]
+      if (!Array.isArray(allowed) || allowed.length === 0) {
+        throw new MedusaError(
+          MedusaError.Types.INVALID_DATA,
+          `Product variant "${item.variant_id}" is not eligible for subscriptions`
+        )
+      }
+      if (!allowed.includes(item.plan_id)) {
+        throw new MedusaError(
+          MedusaError.Types.INVALID_DATA,
+          `Subscription plan "${item.plan_id}" is not allowed for product variant "${item.variant_id}"`
+        )
+      }
     }
 
     const resolvedPlan =

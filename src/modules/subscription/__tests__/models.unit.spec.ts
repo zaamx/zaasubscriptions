@@ -17,6 +17,7 @@ import SubscriptionItem from "../models/subscription-item"
 import SubscriptionCycle from "../models/subscription-cycle"
 import SubscriptionPaymentRetry from "../models/subscription-payment-retry"
 import { Migration20261208000001 } from "../migrations/Migration20261208000001"
+import { Migration20261209000001 } from "../migrations/Migration20261209000001"
 import productSubscriptionConfigLink from "../../../links/product-subscription-config"
 import subscriptionCustomerLink from "../../../links/subscription-customer"
 import subscriptionOrderLink from "../../../links/subscription-order"
@@ -183,6 +184,8 @@ describe("Subscription v2 module, DML models, links, and migration", () => {
 
     const configMeta = MetadataStorage.getMetadataFromDecorator(mikroEntities[0])
     expect(configMeta.tableName).toBe("product_subscription_config")
+    expect(configMeta.properties.variant_plans).toBeDefined()
+    expect(configMeta.properties.variant_plans.nullable).toBe(true)
     expect(configMeta.properties.plans.pivotTable).toBe(
       "product_subscription_plan"
     )
@@ -292,5 +295,30 @@ describe("Subscription v2 module, DML models, links, and migration", () => {
     expect(combinedSql).toContain(
       'CREATE UNIQUE INDEX IF NOT EXISTS "UQ_subscription_cycle_key" ON "subscription_cycle" ("subscription_id", "cycle_key") WHERE deleted_at IS NULL;'
     )
+  })
+
+  it("emits idempotent additive variant_plans SQL in Migration20261209000001 up() and down()", async () => {
+    const upQueries: string[] = []
+    const downQueries: string[] = []
+    const migration = Object.create(
+      Migration20261209000001.prototype
+    ) as Migration20261209000001 & { addSql: (sql: string) => void }
+
+    migration.addSql = (sql: string) => {
+      upQueries.push(sql)
+    }
+    await migration.up()
+
+    migration.addSql = (sql: string) => {
+      downQueries.push(sql)
+    }
+    await migration.down()
+
+    expect(upQueries).toEqual([
+      'ALTER TABLE "product_subscription_config" ADD COLUMN IF NOT EXISTS "variant_plans" jsonb NULL;',
+    ])
+    expect(downQueries).toEqual([
+      'ALTER TABLE "product_subscription_config" DROP COLUMN IF EXISTS "variant_plans";',
+    ])
   })
 })

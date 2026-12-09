@@ -7,6 +7,7 @@ const ProductSubscriptionConfig = model.define("product_subscription_config", {
   is_subscribable: model.boolean().default(false),
   subscription_only: model.boolean().default(false),
   default_plan_id: model.text().nullable(),
+  variant_plans: model.json().nullable(),
   metadata: model.json().nullable(),
   plans: model.manyToMany(() => SubscriptionPlan, {
     mappedBy: "product_configs",

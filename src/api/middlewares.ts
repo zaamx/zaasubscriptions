@@ -64,6 +64,7 @@ const ADMIN_PRODUCT_CONFIG_DEFAULTS = [
   "is_subscribable",
   "subscription_only",
   "default_plan_id",
+  "variant_plans",
   "metadata",
   "plans.*",
   "created_at",

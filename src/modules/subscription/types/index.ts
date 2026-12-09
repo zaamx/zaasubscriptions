@@ -78,9 +78,14 @@ export enum RetryStatus {
   CANCELED = "canceled",
 }
 
-export type ProductSubscriptionConfigDTO = InferTypeOf<
-  typeof ProductSubscriptionConfig
->
+export type VariantPlansMap = Record<string, string[]>
+
+export type ProductSubscriptionConfigDTO = Omit<
+  InferTypeOf<typeof ProductSubscriptionConfig>,
+  "variant_plans"
+> & {
+  variant_plans: VariantPlansMap | null
+}
 export type SubscriptionPlanDTO = InferTypeOf<typeof SubscriptionPlan>
 export type SubscriptionDTO = InferTypeOf<typeof Subscription>
 export type SubscriptionItemDTO = InferTypeOf<typeof SubscriptionItem>

@@ -266,6 +266,7 @@ function makeProductConfig(overrides: Record<string, any> = {}) {
     is_subscribable: true,
     subscription_only: false,
     default_plan_id: "plan_monthly",
+    variant_plans: null,
     metadata: null,
     plans: ["plan_monthly"],
     ...overrides,
@@ -1047,6 +1048,102 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
       })
     })
 
+    it("enforces per-variant variant_plans restrictions while inheriting all product plans for unmapped variants", async () => {
+      const { container, state } = createLifecycleHarness({
+        variants: [
+          { id: "var_monthly", product_id: "prod_1", title: "Mensualidad" },
+          { id: "var_annual", product_id: "prod_1", title: "Anualidad" },
+          { id: "var_onetime", product_id: "prod_1", title: "Pago Único" },
+          { id: "var_unmapped", product_id: "prod_1", title: "Flexible" },
+        ],
+        productConfigs: [
+          makeProductConfig({
+            id: "psc_hcw",
+            product_id: "prod_1",
+            is_subscribable: true,
+            plans: ["plan_monthly", "plan_annual"],
+            variant_plans: {
+              var_monthly: ["plan_monthly"],
+              var_annual: ["plan_annual"],
+              var_onetime: [],
+            },
+          }),
+        ],
+      })
+
+      // Disallowed pairing: Monthly variant with Annual plan -> INVALID_DATA
+      await expect(
+        createSubscriptionsWorkflow(container).run({
+          input: {
+            customer_id: "cust_1",
+            created_by_actor_type: ActorType.CUSTOMER,
+            created_by_actor_id: "cust_1",
+            region_id: "reg_1",
+            sales_channel_id: "sc_1",
+            start_mode: StartMode.SCHEDULED,
+            items: [
+              {
+                variant_id: "var_monthly",
+                quantity: 1,
+                plan_id: "plan_annual",
+              },
+            ],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("not allowed"),
+      })
+
+      // Empty array [] variant -> explicitly not eligible for subscriptions
+      await expect(
+        createSubscriptionsWorkflow(container).run({
+          input: {
+            customer_id: "cust_1",
+            created_by_actor_type: ActorType.CUSTOMER,
+            created_by_actor_id: "cust_1",
+            region_id: "reg_1",
+            sales_channel_id: "sc_1",
+            start_mode: StartMode.SCHEDULED,
+            items: [
+              {
+                variant_id: "var_onetime",
+                quantity: 1,
+                plan_id: "plan_monthly",
+              },
+            ],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("not eligible"),
+      })
+
+      expect(state.subscriptions).toHaveLength(0)
+
+      // Allowed restricted pairings + unmapped variant inheriting product plans succeed
+      const { result } = await createSubscriptionsWorkflow(container).run({
+        input: {
+          customer_id: "cust_1",
+          created_by_actor_type: ActorType.CUSTOMER,
+          created_by_actor_id: "cust_1",
+          region_id: "reg_1",
+          sales_channel_id: "sc_1",
+          start_mode: StartMode.SCHEDULED,
+          items: [
+            { variant_id: "var_monthly", quantity: 1, plan_id: "plan_monthly" },
+            { variant_id: "var_annual", quantity: 1, plan_id: "plan_annual" },
+            { variant_id: "var_unmapped", quantity: 1, plan_id: "plan_annual" },
+          ],
+        },
+      })
+
+      expect(result.subscriptions).toHaveLength(2)
+      expect(state.items).toHaveLength(3)
+    })
+
     it("rejects an inactive plan (active: false) and mismatched item.product_id", async () => {
       const { container } = createLifecycleHarness({
         plans: [
@@ -1532,6 +1629,93 @@ describe("Task 6: Grouped Subscription Creation & Lifecycle State Machine Workfl
         __isMedusaError: true,
         type: MedusaError.Types.INVALID_DATA,
       })
+    })
+
+    it("enforces variant_plans on updateSubscriptionWorkflow when changing plan_id or items", async () => {
+      const { container } = createLifecycleHarness({
+        variants: [
+          { id: "var_monthly", product_id: "prod_1", title: "Mensualidad" },
+          { id: "var_annual", product_id: "prod_1", title: "Anualidad" },
+          { id: "var_onetime", product_id: "prod_1", title: "Pago Único" },
+        ],
+        productConfigs: [
+          makeProductConfig({
+            id: "psc_hcw",
+            product_id: "prod_1",
+            is_subscribable: true,
+            plans: ["plan_monthly", "plan_annual"],
+            variant_plans: {
+              var_monthly: ["plan_monthly"],
+              var_annual: ["plan_annual"],
+              var_onetime: [],
+            },
+          }),
+        ],
+        subscriptions: [
+          makeSubscription({ id: "sub_hcw", plan_id: "plan_monthly" }),
+        ],
+        items: [
+          makeSubItem({
+            id: "subitem_hcw",
+            subscription_id: "sub_hcw",
+            product_id: "prod_1",
+            variant_id: "var_monthly",
+          }),
+        ],
+      })
+
+      // Changing plan_id to plan_annual while item is still var_monthly -> rejected
+      await expect(
+        updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_hcw",
+            plan_id: "plan_annual",
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("not allowed"),
+      })
+
+      // Swapping item to var_annual while keeping plan_monthly -> rejected
+      await expect(
+        updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_hcw",
+            items: [{ variant_id: "var_annual", quantity: 1 }],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("not allowed"),
+      })
+
+      // Swapping item to var_onetime ([]) -> rejected
+      await expect(
+        updateSubscriptionWorkflow(container).run({
+          input: {
+            id: "sub_hcw",
+            items: [{ variant_id: "var_onetime", quantity: 1 }],
+          },
+        })
+      ).rejects.toMatchObject({
+        __isMedusaError: true,
+        type: MedusaError.Types.INVALID_DATA,
+        message: expect.stringContaining("not eligible"),
+      })
+
+      // Updating both plan_id and item together to a valid pairing succeeds
+      const { result } = await updateSubscriptionWorkflow(container).run({
+        input: {
+          id: "sub_hcw",
+          plan_id: "plan_annual",
+          items: [{ variant_id: "var_annual", quantity: 1 }],
+        },
+      })
+      expect(result.plan_id).toBe("plan_annual")
+      expect((result as any).items[0].variant_id).toBe("var_annual")
     })
   })
 

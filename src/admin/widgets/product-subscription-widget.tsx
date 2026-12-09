@@ -43,6 +43,10 @@ const ProductSubscriptionWidget = ({
   const [subscriptionOnly, setSubscriptionOnly] = useState(false)
   const [selectedPlanIds, setSelectedPlanIds] = useState<string[]>([])
   const [defaultPlanId, setDefaultPlanId] = useState<string>("")
+  const [variantPlansDraft, setVariantPlansDraft] = useState<
+    Record<string, string[]>
+  >({})
+  const [variantPlansOpen, setVariantPlansOpen] = useState(false)
   const queryClient = useQueryClient()
 
   // Display query: loads immediately on mount without UI state gate
@@ -70,6 +74,36 @@ const ProductSubscriptionWidget = ({
 
   const config = configData?.product_subscription_config ?? null
   const assignedPlans = config?.plans ?? []
+  const productVariants = useMemo(
+    () => (Array.isArray(product.variants) ? product.variants : []),
+    [product.variants]
+  )
+  const variantById = useMemo(() => {
+    const map = new Map<string, HttpTypes.AdminProductVariant>()
+    for (const variant of productVariants) {
+      map.set(variant.id, variant)
+    }
+    return map
+  }, [productVariants])
+  const planById = useMemo(() => {
+    const map = new Map<string, SubscriptionPlan>()
+    for (const plan of assignedPlans) {
+      map.set(plan.id, plan)
+    }
+    return map
+  }, [assignedPlans])
+  const configuredVariantPlanEntries = useMemo(() => {
+    if (
+      !config?.variant_plans ||
+      typeof config.variant_plans !== "object" ||
+      Array.isArray(config.variant_plans)
+    ) {
+      return []
+    }
+    return Object.entries(config.variant_plans).filter(([, planIds]) =>
+      Array.isArray(planIds)
+    )
+  }, [config?.variant_plans])
 
   const availablePlans = useMemo(() => {
     const map = new Map<string, SubscriptionPlan>()
@@ -126,11 +160,27 @@ const ProductSubscriptionWidget = ({
       initialPlanIds.includes(config.default_plan_id)
         ? config.default_plan_id
         : ""
+    const initialVariantPlans: Record<string, string[]> = {}
+    if (
+      config?.variant_plans &&
+      typeof config.variant_plans === "object" &&
+      !Array.isArray(config.variant_plans)
+    ) {
+      for (const [variantId, planIds] of Object.entries(config.variant_plans)) {
+        if (Array.isArray(planIds)) {
+          initialVariantPlans[variantId] = planIds.filter((id) =>
+            initialPlanIds.includes(id)
+          )
+        }
+      }
+    }
 
     setIsSubscribable(Boolean(config?.is_subscribable))
     setSubscriptionOnly(Boolean(config?.subscription_only))
     setSelectedPlanIds(initialPlanIds)
     setDefaultPlanId(initialDefault)
+    setVariantPlansDraft(initialVariantPlans)
+    setVariantPlansOpen(Object.keys(initialVariantPlans).length > 0)
     setDrawerOpen(true)
   }
 
@@ -143,7 +193,45 @@ const ProductSubscriptionWidget = ({
       if (exists && defaultPlanId === planId) {
         setDefaultPlanId("")
       }
+      if (exists) {
+        setVariantPlansDraft((current) => {
+          const updated: Record<string, string[]> = {}
+          for (const [variantId, allowed] of Object.entries(current)) {
+            updated[variantId] = allowed.filter((id) => id !== planId)
+          }
+          return updated
+        })
+      }
       return next
+    })
+  }
+
+  const handleToggleVariantRestriction = (
+    variantId: string,
+    restricted: boolean
+  ) => {
+    setVariantPlansDraft((current) => {
+      if (!restricted) {
+        const { [variantId]: _removed, ...rest } = current
+        return rest
+      }
+      return {
+        ...current,
+        [variantId]: [...selectedPlanIds],
+      }
+    })
+  }
+
+  const handleToggleVariantPlan = (variantId: string, planId: string) => {
+    setVariantPlansDraft((current) => {
+      const existing = current[variantId] ?? []
+      const exists = existing.includes(planId)
+      return {
+        ...current,
+        [variantId]: exists
+          ? existing.filter((id) => id !== planId)
+          : [...existing, planId],
+      }
     })
   }
 
@@ -153,11 +241,25 @@ const ProductSubscriptionWidget = ({
       return
     }
 
+    const cleanedVariantPlans: Record<string, string[]> = {}
+    for (const [variantId, planIds] of Object.entries(variantPlansDraft)) {
+      if (productVariants.length > 0 && !variantById.has(variantId)) {
+        continue
+      }
+      cleanedVariantPlans[variantId] = planIds.filter((id) =>
+        selectedPlanIds.includes(id)
+      )
+    }
+
     saveConfigMutation.mutate({
       is_subscribable: isSubscribable,
       subscription_only: subscriptionOnly,
       plan_ids: selectedPlanIds,
       default_plan_id: defaultPlanId || null,
+      variant_plans:
+        Object.keys(cleanedVariantPlans).length > 0
+          ? cleanedVariantPlans
+          : null,
     })
   }
 
@@ -306,6 +408,52 @@ const ProductSubscriptionWidget = ({
                 </div>
               )}
             </div>
+
+            {configuredVariantPlanEntries.length > 0 && (
+              <div className="flex flex-col gap-y-2 border-t border-ui-border-base pt-4">
+                <Text size="small" leading="compact" weight="plus">
+                  Planes por variante ({configuredVariantPlanEntries.length})
+                </Text>
+                <div className="flex flex-col gap-2">
+                  {configuredVariantPlanEntries.map(([variantId, planIds]) => {
+                    const variant = variantById.get(variantId)
+                    return (
+                      <div
+                        key={variantId}
+                        className="bg-ui-bg-component shadow-elevation-card-rest flex flex-wrap items-center justify-between gap-2 rounded-md px-4 py-2"
+                      >
+                        <div className="flex items-center gap-x-2">
+                          <Text size="small" leading="compact" weight="plus">
+                            {variant?.title || variantId}
+                          </Text>
+                          {variant?.sku && (
+                            <Badge size="2xsmall" color="grey">
+                              {variant.sku}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {planIds.length === 0 ? (
+                            <Badge size="2xsmall" color="orange">
+                              No suscribible
+                            </Badge>
+                          ) : (
+                            planIds.map((planId) => {
+                              const plan = planById.get(planId)
+                              return (
+                                <Badge key={planId} size="2xsmall" color="blue">
+                                  {plan ? `${plan.name} (${plan.code})` : planId}
+                                </Badge>
+                              )
+                            })
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -466,6 +614,160 @@ const ProductSubscriptionWidget = ({
                   </div>
                 )}
               </div>
+
+              {isSubscribable &&
+                selectedPlans.length > 0 &&
+                (productVariants.length > 1 ||
+                  Object.keys(variantPlansDraft).length > 0) && (
+                  <div className="flex flex-col gap-y-3 rounded-md border border-ui-border-base p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex flex-col gap-y-1">
+                        <div className="flex items-center gap-x-2">
+                          <Text size="small" leading="compact" weight="plus">
+                            Planes por variante (opcional)
+                          </Text>
+                          {Object.keys(variantPlansDraft).length > 0 && (
+                            <Badge size="2xsmall" color="blue">
+                              {Object.keys(variantPlansDraft).length} restringida
+                              {Object.keys(variantPlansDraft).length === 1
+                                ? ""
+                                : "s"}
+                            </Badge>
+                          )}
+                        </div>
+                        <Text
+                          size="small"
+                          leading="compact"
+                          className="text-ui-fg-subtle"
+                        >
+                          Por defecto cada variante hereda todos los planes del
+                          producto. Restringe planes solo donde sea necesario.
+                        </Text>
+                      </div>
+                      <Button
+                        type="button"
+                        size="small"
+                        variant="secondary"
+                        aria-expanded={variantPlansOpen}
+                        onClick={() => setVariantPlansOpen((open) => !open)}
+                        disabled={saveConfigMutation.isPending}
+                      >
+                        {variantPlansOpen ? "Ocultar" : "Configurar"}
+                      </Button>
+                    </div>
+
+                    {variantPlansOpen && (
+                      <div className="flex flex-col gap-y-2 border-t border-ui-border-base pt-3">
+                        {productVariants.map((variant) => {
+                          const isRestricted = Object.prototype.hasOwnProperty.call(
+                            variantPlansDraft,
+                            variant.id
+                          )
+                          const allowedPlanIds = isRestricted
+                            ? variantPlansDraft[variant.id] ?? []
+                            : []
+
+                          return (
+                            <div
+                              key={variant.id}
+                              className="bg-ui-bg-subtle flex flex-col gap-y-2 rounded-md border border-ui-border-base px-3 py-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-3">
+                                <div className="flex flex-col gap-y-0.5">
+                                  <div className="flex items-center gap-x-2">
+                                    <Text
+                                      size="small"
+                                      leading="compact"
+                                      weight="plus"
+                                    >
+                                      {variant.title || variant.id}
+                                    </Text>
+                                    {variant.sku && (
+                                      <Badge size="2xsmall" color="grey">
+                                        {variant.sku}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <Text
+                                    size="small"
+                                    leading="compact"
+                                    className="text-ui-fg-subtle"
+                                  >
+                                    {isRestricted
+                                      ? allowedPlanIds.length === 0
+                                        ? "Variante no suscribible (0 planes permitidos)"
+                                        : `${allowedPlanIds.length} plan${
+                                            allowedPlanIds.length === 1
+                                              ? ""
+                                              : "es"
+                                          } permitido${
+                                            allowedPlanIds.length === 1
+                                              ? ""
+                                              : "s"
+                                          }`
+                                      : "Hereda todos los planes del producto"}
+                                  </Text>
+                                </div>
+                                <div className="flex items-center gap-x-2">
+                                  <Label
+                                    htmlFor={`restrict-variant-${variant.id}`}
+                                    size="small"
+                                    className="text-ui-fg-subtle"
+                                  >
+                                    Restringir
+                                  </Label>
+                                  <Switch
+                                    id={`restrict-variant-${variant.id}`}
+                                    checked={isRestricted}
+                                    onCheckedChange={(checked) =>
+                                      handleToggleVariantRestriction(
+                                        variant.id,
+                                        checked
+                                      )
+                                    }
+                                    disabled={saveConfigMutation.isPending}
+                                  />
+                                </div>
+                              </div>
+
+                              {isRestricted && (
+                                <div className="flex flex-wrap gap-2 border-t border-ui-border-base pt-2">
+                                  {selectedPlans.map((plan) => {
+                                    const planChecked =
+                                      allowedPlanIds.includes(plan.id)
+                                    return (
+                                      <label
+                                        key={`${variant.id}-${plan.id}`}
+                                        className="bg-ui-bg-component hover:bg-ui-bg-component-hover flex cursor-pointer items-center gap-2 rounded-md border border-ui-border-base px-2.5 py-1.5 transition-colors"
+                                      >
+                                        <Checkbox
+                                          checked={planChecked}
+                                          onCheckedChange={() =>
+                                            handleToggleVariantPlan(
+                                              variant.id,
+                                              plan.id
+                                            )
+                                          }
+                                          disabled={saveConfigMutation.isPending}
+                                        />
+                                        <Text size="small" leading="compact">
+                                          {plan.name}
+                                        </Text>
+                                        <Badge size="2xsmall" color="grey">
+                                          {plan.code}
+                                        </Badge>
+                                      </label>
+                                    )
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           </Drawer.Body>
 

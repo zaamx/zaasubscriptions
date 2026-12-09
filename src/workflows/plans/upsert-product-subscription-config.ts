@@ -22,7 +22,7 @@ export const upsertProductSubscriptionConfigWorkflow = createWorkflow(
   function (input: UpsertProductSubscriptionConfigInput) {
     const productQuery = useQueryGraphStep({
       entity: "product",
-      fields: ["id"],
+      fields: ["id", "variants.id"],
       filters: {
         id: input.product_id,
       },
@@ -42,7 +42,24 @@ export const upsertProductSubscriptionConfigWorkflow = createWorkflow(
             `Product with id "${data.input.product_id}" was not found`
           )
         }
-        return data.input
+        const product = products[0] as {
+          id: string
+          variants?: Array<{ id?: string | null }>
+        }
+        const validVariantIds = Array.isArray(product?.variants)
+          ? product.variants
+              .map((variant) => variant?.id)
+              .filter(
+                (id): id is string => typeof id === "string" && id.length > 0
+              )
+          : data.input.valid_variant_ids
+
+        return {
+          ...data.input,
+          ...(validVariantIds !== undefined
+            ? { valid_variant_ids: validVariantIds }
+            : {}),
+        }
       }
     )
 

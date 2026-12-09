@@ -83,6 +83,8 @@ export type UpsertProductSubscriptionConfigInput = {
   subscription_only?: boolean
   default_plan_id?: string | null
   plan_ids: string[]
+  variant_plans?: Record<string, string[]> | null
+  valid_variant_ids?: string[]
   metadata?: Record<string, unknown> | null
 }
 
@@ -125,6 +127,7 @@ type UpsertCompensationData =
         is_subscribable: boolean
         subscription_only: boolean
         default_plan_id: string | null
+        variant_plans: Record<string, string[]> | null
         metadata: Record<string, unknown> | null
         plans: string[]
       }
@@ -416,13 +419,156 @@ async function assertPlanCodeAvailable(
   }
 }
 
-function extractAssignedPlanIds(config: ProductSubscriptionConfigDTO): string[] {
+function extractAssignedPlanIds(
+  config: Pick<ProductSubscriptionConfigDTO, "plans"> | { plans?: unknown }
+): string[] {
   if (!Array.isArray(config.plans)) {
     return []
   }
   return config.plans
     .map((entry) => (typeof entry === "string" ? entry : entry?.id))
     .filter((id): id is string => typeof id === "string" && id.length > 0)
+}
+
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"])
+
+function cloneVariantPlans(value: unknown): Record<string, string[]> | null {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    value instanceof Date
+  ) {
+    return null
+  }
+  const cloned: Record<string, string[]> = {}
+  for (const [variantId, planIds] of Object.entries(
+    value as Record<string, unknown>
+  )) {
+    if (FORBIDDEN_OBJECT_KEYS.has(variantId)) {
+      continue
+    }
+    if (Array.isArray(planIds)) {
+      cloned[variantId] = planIds.filter(
+        (id): id is string => typeof id === "string"
+      )
+    }
+  }
+  return cloned
+}
+
+function normalizeVariantPlans(
+  value: unknown,
+  assignedPlanIds: string[],
+  validVariantIds: string[] | undefined,
+  productId: string
+): Record<string, string[]> | null {
+  if (value === null) {
+    return null
+  }
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    value instanceof Date
+  ) {
+    throw new MedusaError(
+      MedusaError.Types.INVALID_DATA,
+      "Invalid variant_plans: expected a plain object mapping variant_id to plan ID arrays, or null"
+    )
+  }
+
+  const assignedPlanSet = new Set(assignedPlanIds)
+  const validVariantSet =
+    validVariantIds !== undefined ? new Set(validVariantIds) : null
+  const normalized: Record<string, string[]> = {}
+
+  for (const [rawVariantId, rawPlanIds] of Object.entries(
+    value as Record<string, unknown>
+  )) {
+    const variantId = assertNonEmptyString(rawVariantId, "variant_plans key")
+    if (FORBIDDEN_OBJECT_KEYS.has(variantId)) {
+      throw new MedusaError(
+        MedusaError.Types.INVALID_DATA,
+        `Invalid variant_plans key "${variantId}"`
+      )
+    }
+    if (validVariantSet !== null && !validVariantSet.has(variantId)) {
+      throw new MedusaError(
+        MedusaError.Types.INVALID_DATA,
+        `Variant "${variantId}" in variant_plans does not belong to product "${productId}"`
+      )
+    }
+    if (!Array.isArray(rawPlanIds)) {
+      throw new MedusaError(
+        MedusaError.Types.INVALID_DATA,
+        `Invalid variant_plans["${variantId}"]: expected an array of plan IDs`
+      )
+    }
+
+    const seen = new Set<string>()
+    const deduped: string[] = []
+    for (const rawPlanId of rawPlanIds) {
+      const planId = assertNonEmptyString(
+        rawPlanId,
+        `variant_plans["${variantId}"][]`
+      )
+      if (!assignedPlanSet.has(planId)) {
+        throw new MedusaError(
+          MedusaError.Types.INVALID_DATA,
+          `Plan "${planId}" in variant_plans["${variantId}"] must be included in plan_ids`
+        )
+      }
+      if (!seen.has(planId)) {
+        seen.add(planId)
+        deduped.push(planId)
+      }
+    }
+
+    normalized[variantId] = deduped
+  }
+
+  return normalized
+}
+
+function pruneVariantPlans(
+  existingVariantPlans: unknown,
+  assignedPlanIds: string[]
+): Record<string, string[]> | null {
+  if (
+    !existingVariantPlans ||
+    typeof existingVariantPlans !== "object" ||
+    Array.isArray(existingVariantPlans) ||
+    existingVariantPlans instanceof Date
+  ) {
+    return null
+  }
+
+  const assignedSet = new Set(assignedPlanIds)
+  const pruned: Record<string, string[]> = {}
+
+  for (const [variantId, planIds] of Object.entries(
+    existingVariantPlans as Record<string, unknown>
+  )) {
+    if (FORBIDDEN_OBJECT_KEYS.has(variantId) || !Array.isArray(planIds)) {
+      continue
+    }
+    const seen = new Set<string>()
+    const kept: string[] = []
+    for (const planId of planIds) {
+      if (
+        typeof planId === "string" &&
+        assignedSet.has(planId) &&
+        !seen.has(planId)
+      ) {
+        seen.add(planId)
+        kept.push(planId)
+      }
+    }
+    pruned[variantId] = kept
+  }
+
+  return pruned
 }
 
 function normalizePlanIdList(planIds: unknown): string[] {
@@ -714,6 +860,16 @@ export const upsertProductSubscriptionConfigStep = createStep(
       }
     }
 
+    const normalizedInputVariantPlans =
+      input.variant_plans !== undefined
+        ? normalizeVariantPlans(
+            input.variant_plans,
+            uniquePlanIds,
+            input.valid_variant_ids,
+            productId
+          )
+        : undefined
+
     const existingList =
       await subscriptionModuleService.listProductSubscriptionConfigs(
         { product_id: productId },
@@ -728,18 +884,18 @@ export const upsertProductSubscriptionConfigStep = createStep(
           is_subscribable: input.is_subscribable,
           subscription_only: input.subscription_only ?? false,
           default_plan_id: input.default_plan_id ?? null,
+          variant_plans: normalizedInputVariantPlans ?? null,
           metadata: assertValidMetadata(input.metadata),
           plans: uniquePlanIds,
         })
       const createdRecord = (
         Array.isArray(createdRaw) ? createdRaw[0] : createdRaw
-      ) as ProductSubscriptionConfigDTO
+      ) as unknown as ProductSubscriptionConfigDTO
 
-      const hydrated =
-        await subscriptionModuleService.retrieveProductSubscriptionConfig(
-          createdRecord.id,
-          { relations: ["plans"] }
-        )
+      const hydrated = (await subscriptionModuleService.retrieveProductSubscriptionConfig(
+        createdRecord.id,
+        { relations: ["plans"] }
+      )) as unknown as ProductSubscriptionConfigDTO
 
       return new StepResponse(
         { config: hydrated, created: true },
@@ -756,6 +912,7 @@ export const upsertProductSubscriptionConfigStep = createStep(
       is_subscribable: existing.is_subscribable,
       subscription_only: existing.subscription_only,
       default_plan_id: existing.default_plan_id ?? null,
+      variant_plans: cloneVariantPlans(existing.variant_plans),
       metadata: existing.metadata ?? null,
       plans: extractAssignedPlanIds(existing),
     }
@@ -770,6 +927,11 @@ export const upsertProductSubscriptionConfigStep = createStep(
       nextDefaultPlanId = existing.default_plan_id
     }
 
+    const nextVariantPlans =
+      normalizedInputVariantPlans !== undefined
+        ? normalizedInputVariantPlans
+        : pruneVariantPlans(existing.variant_plans, uniquePlanIds)
+
     await subscriptionModuleService.updateProductSubscriptionConfigs({
       id: existing.id,
       is_subscribable: input.is_subscribable,
@@ -778,6 +940,7 @@ export const upsertProductSubscriptionConfigStep = createStep(
           ? input.subscription_only
           : existing.subscription_only,
       default_plan_id: nextDefaultPlanId,
+      variant_plans: nextVariantPlans,
       metadata:
         input.metadata !== undefined
           ? assertValidMetadata(input.metadata)
@@ -785,11 +948,10 @@ export const upsertProductSubscriptionConfigStep = createStep(
       plans: uniquePlanIds,
     })
 
-    const hydrated =
-      await subscriptionModuleService.retrieveProductSubscriptionConfig(
-        existing.id,
-        { relations: ["plans"] }
-      )
+    const hydrated = (await subscriptionModuleService.retrieveProductSubscriptionConfig(
+      existing.id,
+      { relations: ["plans"] }
+    )) as unknown as ProductSubscriptionConfigDTO
 
     return new StepResponse(
       { config: hydrated, created: false },
