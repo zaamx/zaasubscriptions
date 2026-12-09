@@ -59,9 +59,11 @@ export default defineConfig({
 
 El plugin inyecta automáticamente en el panel de Medusa Admin (`/app`):
 
-1. **Product Details Widget (`product.details.after`):** En la vista de cualquier producto permite activar `Subscribable`, marcar `Subscription Only`, seleccionar los planes permitidos y definir el `Default Plan`.
+1. **Product Details Widget (`product.details.after`):** En la vista de cualquier producto permite activar `Subscribable`, marcar `Subscription Only`, seleccionar los planes permitidos, definir el `Default Plan` y, en productos con múltiples variantes, restringir **Planes por variante** (`variant_plans`, o excluir una variante dejándola con 0 planes).
 2. **Subscription Plans (`/app/subscriptions/plans`):** CRUD completo para crear, editar, activar/archivar o eliminar planes (`interval_unit`, `interval_count`, `duration_cycles`, `billing_anchor_mode`, `anchor_day`, `anchor_month`, `anchor_cutoff_days`, `timezone`, `pricing_mode`, `discount_pct`, `default_billing_mode`, `grace_days`, `max_skipped_cycles`).
 3. **Subscriptions List (`/app/subscriptions`) y Detail (`/app/subscriptions/:id`):** Filtros por `status`, `billing_mode`, `customer_id`; detalle con contexto, items, historial de ciclos (con enlace directo al Draft Order o Order convertido), historial de reintentos y acciones: `Generate Draft`, `Pause`, `Resume`, `Skip Cycle`, `Cancel at Period End` y `Cancel Now`.
+
+> Para el manual paso a paso de operación diaria, consulta [docs/guia-operador.md](./docs/guia-operador.md).
 
 ---
 
@@ -120,8 +122,8 @@ curl -X POST 'http://localhost:9000/admin/subscription-plans' \
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| `GET` | `/admin/products/:id/subscription-config` | Consultar configuración y planes asignados al producto |
-| `POST` | `/admin/products/:id/subscription-config` | Crear o actualizar `is_subscribable`, `subscription_only`, `plan_ids` y `default_plan_id` |
+| `GET` | `/admin/products/:id/subscription-config` | Consultar configuración, planes asignados y `variant_plans` del producto |
+| `POST` | `/admin/products/:id/subscription-config` | Crear o actualizar `is_subscribable`, `subscription_only`, `plan_ids`, `default_plan_id` y `variant_plans` opcional |
 
 ```bash
 curl -X POST 'http://localhost:9000/admin/products/prod_01.../subscription-config' \
@@ -131,9 +133,15 @@ curl -X POST 'http://localhost:9000/admin/products/prod_01.../subscription-confi
     "is_subscribable": true,
     "subscription_only": false,
     "plan_ids": ["plan_01A...", "plan_01B..."],
-    "default_plan_id": "plan_01A..."
+    "default_plan_id": "plan_01A...",
+    "variant_plans": {
+      "variant_01M...": ["plan_01A..."],
+      "variant_01A...": ["plan_01B..."],
+      "variant_01U...": []
+    }
   }'
 ```
+*(Omitir una variante de `variant_plans` hace que herede todos los `plan_ids`; asignar `[]` la excluye de suscripciones; todo `plan_id` en `variant_plans` debe estar incluido en `plan_ids`.)*
 
 ### Suscripciones y operaciones
 
@@ -159,7 +167,7 @@ Requieren `x-publishable-api-key`. Los endpoints bajo `/store/customers/me/subsc
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| `GET` | `/store/products/:id/subscription-config` | Público con publishable key. Retorna `is_subscribable`, `subscription_only` y únicamente los planes activos |
+| `GET` | `/store/products/:id/subscription-config` | Público con publishable key. Retorna `is_subscribable`, `subscription_only`, únicamente los planes activos y `variant_plans` filtrado a planes activos |
 | `GET` | `/store/customers/me/subscriptions` | Lista las suscripciones del cliente autenticado |
 | `POST` | `/store/customers/me/subscriptions` | Crea una suscripción por cada `grouping_key` distinto. Rechaza con HTTP `400` cualquier campo no permitido como `unit_price`, `override_unit_price`, `status` o `customer_id` |
 | `GET` | `/store/customers/me/subscriptions/:id` | Detalle de suscripción propia (`404` si pertenece a otro cliente) |
@@ -262,7 +270,20 @@ handleDraftOrderConvertedWorkflow.hooks.resolveNextBillingDate(resolveCustomDate
 handlePaymentCapturedWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
 handleCycleOrderCanceledWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
 expireGraceCycleWorkflow.hooks.resolveNextBillingDate(resolveCustomDate)
+
+// 6. Personalizar payload off-session por encima de los adaptadores de pago (rama auto_charge)
+generateSubscriptionDraftWorkflow.hooks.resolveOffSessionPaymentData(async (payload, { container }) => {
+  // payload incluye adapter_id, default_data, provider_id, payment_method_id, subscription, cycle, draft_order
+  return {
+    data: {
+      ...payload.default_data,
+      description: `Suscripción ${payload.subscription.id} — Ciclo #${payload.cycle.cycle_number}`,
+    },
+  }
+})
 ```
+
+Para registrar un adaptador reutilizable por procesador de pagos (ej. MercadoPago, Conekta, PayPal) importa `registerSubscriptionPaymentAdapter` desde `@zaamx/medusa-subscriptions/providers/payment` (y el adaptador built-in de Stripe en `@zaamx/medusa-subscriptions/providers/payment/stripe`). Consulta [docs/procesadores-de-pago.md](./docs/procesadores-de-pago.md) para ver los contratos completos y ejemplos.
 
 ---
 
@@ -298,3 +319,12 @@ Qué realiza el backfill de forma **idempotente**:
 - Resuelve `product_id` en los items y convierte bundles v1 (`metadata.is_bundle === true` + `metadata.bundle_items`) a `item_type: "bundle"` + `item_config: { bundle_children }`.
 - Las suscripciones activas con datos completos quedan `active` con `next_billing_at` calculado; las activas sin items (`no_items`) o sin contexto de orden (`missing_order_context`) pasan de forma segura a `on_hold`.
 - Una segunda ejecución de `migrate-legacy` omite todas las filas migradas (`skipped_already_migrated`) sin generar duplicados.
+
+---
+
+## 8. Guías especializadas
+
+- [docs/guia-operador.md](./docs/guia-operador.md) — Manual operativo paso a paso para operadores/administradores en Medusa Admin (`/app`)
+- [docs/integracion-frontend.md](./docs/integracion-frontend.md) — Guía de integración para Storefront, POS Self-Service (`@zaamx/netme-pos`) y POS Admin con ejemplos JSON y tabla de errores HTTP
+- [docs/procesadores-de-pago.md](./docs/procesadores-de-pago.md) — Arquitectura multi-procesador, adaptadores en `src/providers/payment/` y personalización *off-session*
+- [DOC.md](./DOC.md) — Arquitectura técnica, modelos DML, máquina de estados, hooks, eventos, jobs y migraciones

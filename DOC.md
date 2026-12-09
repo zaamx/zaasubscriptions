@@ -26,6 +26,7 @@ Arquitectura técnica del plugin agnóstico de suscripciones para **MedusaJS v2.
 | `is_subscribable` | `boolean` (default `false`) | Habilita compras recurrentes |
 | `subscription_only` | `boolean` (default `false`) | Indica si solo admite compra por suscripción |
 | `default_plan_id` | `text` (nullable) | Plan preseleccionado (debe pertenecer a `plans`) |
+| `variant_plans` | `jsonb` (nullable) | Mapeo opcional `{ [variant_id]: plan_id[] }` que restringe planes por variante (`[]` excluye la variante; variante ausente hereda `plans`). Todo `plan_id` listado debe pertenecer a `plans`. |
 | `metadata` | `jsonb` (nullable) | Metadata extensible |
 | `plans` | `manyToMany` → `SubscriptionPlan` | Pivote `product_subscription_plan` |
 
@@ -149,7 +150,7 @@ Registra intentos dunning para `auto_charge`: `attempt_number`, `status` (`pendi
    - `createCleanDraftOrderStep`: crea Draft Order nuevo con `createOrderWorkflow` (`status: "draft"`, `is_draft_order: true`, `metadata.is_subscription = "true"`).
    - `createPaymentCollectionsStep` + `createRemoteLinkStep`: enlaza `order ↔ payment_collection` y `subscription ↔ order` (con `cycle_id`).
    - Hook `afterSubscriptionDraftCreated`: permite que plugins externos (ej. `netme-pos`) creen enlaces o metadata adicional.
-   - Si `billing_mode === "auto_charge"`: Hook `beforeSubscriptionDraftConvert` (si lanza `MedusaError`, aborta antes de tocar pagos o convertir el borrador) → `resolveCustomerPaymentMethodStep` → `chargeAndConvertDraftStep` (crea sesión `off_session: true, confirm: true, capture_method: "manual"` con `idempotency_key`, autoriza, convierte Draft Order con `convertDraftOrderWorkflow` y captura si no fue auto-capturado, con compensación de reembolso/cancelación).
+   - Si `billing_mode === "auto_charge"`: Hook `beforeSubscriptionDraftConvert` (si lanza `MedusaError`, aborta antes de tocar pagos o convertir el borrador) → `resolveCustomerPaymentMethodStep` → `buildOffSessionPaymentSessionPayload` (`src/providers/payment/`) → Hook `resolveOffSessionPaymentData` (prioridad máxima si retorna objeto/payload) → `chargeAndConvertDraftStep` (crea sesión *off-session* con `idempotency_key`, autoriza, convierte Draft Order con `convertDraftOrderWorkflow` y captura si no fue auto-capturado, con compensación de reembolso/cancelación).
    - `finalizeCycleStateStep`:
      - `draft_manual`: ciclo → `draft_open` (con `grace_expires_at`), suscripción → `pending_payment`, emite `subscription.draft_created`.
      - `auto_charge`: ciclo → `paid`, incrementa `completed_cycles`, avanza `next_billing_at` (o expira si completó `duration_cycles`/`end_at`), resuelve retries pendientes y emite `subscription.draft_created` + `subscription.cycle_paid`.
@@ -174,6 +175,7 @@ Registra intentos dunning para `auto_charge`: `attempt_number`, `status` (`pendi
 | `afterSubscriptionDraftCreated` | `generateSubscriptionDraftWorkflow` | `{ subscription, cycle, draft_order }` | Enlazar el Draft Order recién creado con módulos externos (ej. link de atribución en POS) o notificaciones. |
 | `beforeSubscriptionDraftConvert` | `generateSubscriptionDraftWorkflow` (rama `auto_charge`), `convertSubscriptionDraftWorkflow` | `{ subscription, cycle, draft_order }` | Validar reglas previas (stock, elegibilidad, etc.) antes de autorizar/capturar el pago y convertir el Draft Order en Order. Lanzar `MedusaError` aborta el cobro y la conversión. |
 | `resolveNextBillingDate` | `generateSubscriptionDraftWorkflow`, `handleDraftOrderConvertedWorkflow`, `handlePaymentCapturedWorkflow`, `handleCycleOrderCanceledWorkflow`, `expireGraceCycleWorkflow` | `{ subscription, plan, base_date }` | Calcular y retornar la próxima fecha (`Date` o ISO string) cuando `plan.billing_anchor_mode === "custom_hook"`. |
+| `resolveOffSessionPaymentData` | `generateSubscriptionDraftWorkflow` (rama `auto_charge`) | `{ subscription, cycle, draft_order, provider_id, payment_method_id, amount, currency_code, attempt_number, idempotency_key, customer, account_holder, adapter_id, default_data }` | Personalizar o reemplazar el payload (`{ data, context?, authorize_context? }` u objeto plano para `data`) enviado a `createPaymentSession` / `authorizePaymentSession` con precedencia sobre los adaptadores registrados. |
 
 > [!TIP]
 > Cuando `billing_anchor_mode === "custom_hook"`, registra tu handler de `resolveNextBillingDate` en **los 5 workflows** listados arriba para cubrir creación de borrador, conversión POS/checkout, captura diferida, cancelación de orden y expiración de gracia.
@@ -229,3 +231,26 @@ Todos los jobs usan paginación por cursor (`id > lastId`, orden `id ASC`) para 
 | `Migration20250129183505` | Crea tablas base v1 `subscription` y `subscription_item` |
 | `Migration20250329073250` | Agrega `weekly` al enum `interval` v1 |
 | `Migration20261208000001` | Crea `product_subscription_config`, `subscription_plan`, `product_subscription_plan`, `subscription_cycle` (con `UQ_subscription_cycle_key`), `subscription_payment_retry`; actualiza aditivamente `subscription` y `subscription_item` preservando todas las filas v1 |
+| `Migration20261209000001` | Agrega la columna aditiva `variant_plans jsonb NULL` en `product_subscription_config` para mapeo opcional de planes por variante |
+
+---
+
+## 9. Adaptadores Modulares de Pago (`src/providers/payment/`)
+
+El core no importa ningún SDK de procesador de pagos y opera exclusivamente contra `Modules.PAYMENT`. Para cobros `auto_charge` *off-session*, el payload de sesión se resuelve en este orden de prioridad:
+
+1. Hook `generateSubscriptionDraftWorkflow.hooks.resolveOffSessionPaymentData`
+2. Adaptadores personalizados registrados vía `registerSubscriptionPaymentAdapter` (`@zaamx/medusa-subscriptions/providers/payment`), en orden LIFO
+3. Adaptador built-in `stripePaymentAdapter` (`@zaamx/medusa-subscriptions/providers/payment/stripe`, coincide con `stripe`, `pp_stripe`, `pp_stripe_*`)
+4. Adaptador genérico `defaultPaymentAdapter` (`@zaamx/medusa-subscriptions/providers/payment/default`)
+
+Consulta los contratos completos, requisitos de `AbstractPaymentProvider` y ejemplos en [docs/procesadores-de-pago.md](./docs/procesadores-de-pago.md).
+
+---
+
+## 10. Guías complementarias
+
+- [docs/guia-operador.md](./docs/guia-operador.md) — Manual operativo en Medusa Admin (`/app`)
+- [docs/integracion-frontend.md](./docs/integracion-frontend.md) — Integración Storefront, POS Self-Service y POS Admin
+- [docs/procesadores-de-pago.md](./docs/procesadores-de-pago.md) — Arquitectura multi-procesador y adaptadores de pago
+- [USAGE.md](./USAGE.md) — Guía rápida de configuración, endpoints y backfill v1 → v2
