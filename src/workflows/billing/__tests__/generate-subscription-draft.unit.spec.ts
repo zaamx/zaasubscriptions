@@ -1352,6 +1352,10 @@ describe("Task 7: Clean Draft Generation, Dual Billing & Failure Handling", () =
               off_session: true,
               confirm: true,
               capture_method: "manual",
+              automatic_payment_methods: {
+                enabled: true,
+                allow_redirects: "never",
+              },
               payment_method: "pm_card_visa",
               idempotency_key: `${result.cycle.id}-attempt-0`,
             }),

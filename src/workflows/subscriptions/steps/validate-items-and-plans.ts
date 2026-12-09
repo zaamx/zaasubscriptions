@@ -7,6 +7,7 @@ import { SUBSCRIPTION_MODULE } from "../../../modules/subscription"
 import type SubscriptionModuleService from "../../../modules/subscription/service"
 import {
   ActorType,
+  BillingAnchorMode,
   BillingMode,
   type BillingModeValue,
   PricingMode,
@@ -636,12 +637,35 @@ export const validateItemsAndPlansStep = createStep(
       if (!group) {
         let schedule: ReturnType<typeof calculateInitialSchedule>
         try {
-          schedule = calculateInitialSchedule({
-            now,
-            start_mode: startMode,
-            start_at: groupingStartAt,
-            plan: planSpec,
-          })
+          if (planSpec.billing_anchor_mode === BillingAnchorMode.CUSTOM_HOOK) {
+            if (startMode === StartMode.IMMEDIATE) {
+              schedule = {
+                start_at: new Date(now.getTime()),
+                next_billing_at: new Date(now.getTime()),
+                end_at: null,
+                generate_immediately: true,
+              }
+            } else {
+              if (!groupingStartAt) {
+                throw new Error(
+                  `Plan "${plan.id}" uses billing_anchor_mode "custom_hook" and requires an explicit start_at when start_mode is "scheduled"`
+                )
+              }
+              schedule = {
+                start_at: new Date(groupingStartAt.getTime()),
+                next_billing_at: new Date(groupingStartAt.getTime()),
+                end_at: null,
+                generate_immediately: false,
+              }
+            }
+          } else {
+            schedule = calculateInitialSchedule({
+              now,
+              start_mode: startMode,
+              start_at: groupingStartAt,
+              plan: planSpec,
+            })
+          }
         } catch (err) {
           throw new MedusaError(
             MedusaError.Types.INVALID_DATA,

@@ -160,6 +160,10 @@ export const chargeAndConvertDraftStep = createStep(
           off_session: true,
           confirm: true,
           capture_method: "manual",
+          automatic_payment_methods: {
+            enabled: true,
+            allow_redirects: "never",
+          },
           payment_method: input.payment_method_id,
           idempotency_key: idempotencyKey,
           metadata: {
