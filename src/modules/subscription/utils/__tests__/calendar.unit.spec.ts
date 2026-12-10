@@ -179,21 +179,55 @@ describe("Pure Calendar, Billing Anchor & Grouping Key Engine", () => {
       expect(next.toISOString()).toBe("2026-06-02T02:00:00.000Z")
     })
 
-    it("aligns non-anchor weekday to upcoming anchor weekday or jumps interval when within cutoff", () => {
+    it("advances multi-week fixed_weekday plans by (count - 1) weeks beyond upcoming anchor when outside cutoff, and count weeks when within cutoff", () => {
       // 2026-05-06 is Wednesday (5 days before Monday 2026-05-11)
       const wednesday = new Date("2026-05-06T16:00:00.000Z")
 
-      const upcomingMonday = calculateNextBillingDate({
+      // Every 4 weeks on Monday (cutoff=0): never bills 5 days later; advances 3 weeks beyond May 11 -> Monday 2026-06-01 (26 days)
+      const nextFourWeekMonday = calculateNextBillingDate({
         baseDate: wednesday,
         plan: fourWeekMondayPlan,
       })
-      expect(upcomingMonday.toISOString()).toBe("2026-05-11T16:00:00.000Z")
+      expect(nextFourWeekMonday.toISOString()).toBe("2026-06-01T16:00:00.000Z")
 
+      // Within 5-day cutoff: advances full 4 weeks beyond May 11 -> Monday 2026-06-08 (33 days)
       const withCutoff = calculateNextBillingDate({
         baseDate: wednesday,
         plan: { ...fourWeekMondayPlan, anchor_cutoff_days: 5 },
       })
       expect(withCutoff.toISOString()).toBe("2026-06-08T16:00:00.000Z")
+
+      // 1-week plan (count=1) outside cutoff still aligns to upcoming Monday (5 days later)
+      const weeklyMonday = calculateNextBillingDate({
+        baseDate: wednesday,
+        plan: { ...fourWeekMondayPlan, interval_count: 1 },
+      })
+      expect(weeklyMonday.toISOString()).toBe("2026-05-11T16:00:00.000Z")
+    })
+
+    it("never bills multi-month fixed_month_day plans a few days later when outside cutoff", () => {
+      const semiannualDay15: PlanScheduleSpec = {
+        interval_unit: IntervalUnit.MONTH,
+        interval_count: 6,
+        billing_anchor_mode: BillingAnchorMode.FIXED_MONTH_DAY,
+        anchor_day: 15,
+        anchor_cutoff_days: 0,
+        timezone: "America/Mexico_City",
+      }
+
+      // Dec 9 (6 days before Dec 15) -> advances 5 months to May 15 instead of Dec 15
+      const fromDec9 = calculateNextBillingDate({
+        baseDate: new Date("2026-12-09T18:00:00.000Z"),
+        plan: semiannualDay15,
+      })
+      expect(fromDec9.toISOString()).toBe("2027-05-15T18:00:00.000Z")
+
+      // Renewal on anchor day Dec 15 -> advances full 6 months to June 15
+      const fromDec15 = calculateNextBillingDate({
+        baseDate: new Date("2026-12-15T18:00:00.000Z"),
+        plan: semiannualDay15,
+      })
+      expect(fromDec15.toISOString()).toBe("2027-06-15T18:00:00.000Z")
     })
   })
 

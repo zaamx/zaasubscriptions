@@ -129,13 +129,17 @@ function resolveFixedMonthDay(
   const cutoff = Math.max(0, plan.anchor_cutoff_days ?? 0)
   const targetDayThisMonth = Math.min(anchorDay, dt.daysInMonth!)
   const daysUntil = targetDayThisMonth - dt.day
+  const monthsToAdd =
+    plan.interval_unit === IntervalUnit.YEAR ? count * 12 : count
 
   if (daysUntil > cutoff) {
+    if (monthsToAdd > 1) {
+      const targetMonth = dt.startOf("month").plus({ months: monthsToAdd - 1 })
+      return setYearMonthDay(dt, targetMonth.year, targetMonth.month, anchorDay)
+    }
     return dt.set({ day: targetDayThisMonth })
   }
 
-  const monthsToAdd =
-    plan.interval_unit === IntervalUnit.YEAR ? count * 12 : count
   const targetMonth = dt.startOf("month").plus({ months: monthsToAdd })
   return setYearMonthDay(dt, targetMonth.year, targetMonth.month, anchorDay)
 }
@@ -148,14 +152,17 @@ function resolveFixedWeekday(
   const anchorWeekday = assertIntInRange(plan.anchor_day, 1, 7, "anchor_day")
   const cutoff = Math.max(0, plan.anchor_cutoff_days ?? 0)
   const daysUntil = (anchorWeekday - dt.weekday + 7) % 7
+  const anchored = dt.plus({ days: daysUntil })
 
-  if (daysUntil > cutoff) {
-    return dt.plus({ days: daysUntil })
+  if (plan.interval_unit === IntervalUnit.WEEK) {
+    if (daysUntil > cutoff) {
+      return count > 1 ? anchored.plus({ weeks: count - 1 }) : anchored
+    }
+    return anchored.plus({ weeks: count })
   }
 
-  const anchored = dt.plus({ days: daysUntil })
-  if (plan.interval_unit === IntervalUnit.WEEK) {
-    return anchored.plus({ weeks: count })
+  if (daysUntil > cutoff && plan.interval_unit === IntervalUnit.DAY && count <= 7) {
+    return anchored
   }
 
   const shifted = addInterval(anchored, plan.interval_unit, count)
@@ -187,14 +194,23 @@ function resolveFixedYearDate(
       Date.UTC(dt.year, dt.month - 1, dt.day)) /
     86_400_000
 
-  if (daysUntil > cutoff) {
-    return candidateThisYear
-  }
-
   const yearsToAdd =
     plan.interval_unit === IntervalUnit.YEAR
       ? count
       : Math.max(1, Math.ceil(count / 12))
+
+  if (daysUntil > cutoff) {
+    if (yearsToAdd > 1) {
+      return setYearMonthDay(
+        dt,
+        dt.year + yearsToAdd - 1,
+        anchorMonth,
+        anchorDay
+      )
+    }
+    return candidateThisYear
+  }
+
   return setYearMonthDay(dt, dt.year + yearsToAdd, anchorMonth, anchorDay)
 }
 
