@@ -2,7 +2,7 @@
 
 # --- Variables de Ruta ---
 CORE_PATH="/Users/alonsoavila/Dev/hcw-store-2025/medusa/hcw-store"
-PLUGIN_PATH="/Users/alonsoavila/Dev/hcw-store-2025/medusa/plugins/zaasubscriptions"
+PLUGIN_PATH="/Users/alonsoavila/Dev/zaamx/multinivel/golife/dbGoLife/mlml-medusa-plugins/netme-subscriptions"
 PLUGIN_NAME="@zaamx/medusa-subscriptions"
 
 # --- Ejecución ---
